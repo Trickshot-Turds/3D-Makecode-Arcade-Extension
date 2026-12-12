@@ -1,5 +1,5 @@
 /**
- * 3DArcade
+ * 3DArcade 0.7.0 - extension source only
  * Reusable XYZ voxel engine for MakeCode Arcade
  *
  * Features:
@@ -128,12 +128,14 @@ namespace Arcade3D {
         p: number[]
         v: number[]
         mass: number
+        enabled: boolean
         constructor(id: number, m: number, x: number, y: number, z: number) {
             this.id = id
             this.material = m
             this.p = [x,y,z]
             this.v = [0,0,0]
             this.mass = 1
+            this.enabled = true
         }
     }
     let bodies: MovingCube[] = []
@@ -157,6 +159,34 @@ namespace Arcade3D {
     function findCube(id: number): MovingCube {
         for (let b of bodies) if (b.id == id) return b
         return null
+    }
+
+    let physicsEnabled = true
+    let timeScale = 1
+
+    /** Pause simulation without stopping rendering or losing velocity. */
+    //% blockId=arcade3d_enable_physics block="enable physics $enabled" group="Physics"
+    export function enablePhysics(enabled: boolean) {
+        if (enabled == physicsEnabled) return
+        physicsEnabled = enabled
+        lastTick = game.runtime()
+    }
+
+    /** Freeze a cube as a solid obstacle. Resume with its saved velocity. */
+    //% blockId=arcade3d_block_physics block="moving block $id physics $enabled" group="Physics"
+    export function setBlockPhysics(id: number, enabled: boolean) {
+        let b = findCube(id)
+        if (b) b.enabled = enabled
+    }
+
+    /** Simulation rate from 0 to 2. One is normal speed. */
+    //% blockId=arcade3d_time_scale block="physics time scale $factor" group="Physics"
+    //% factor.defl=1
+    export function setTimeScale(factor: number) {
+        let rate = clamp(factor, 0, 2)
+        if (rate == timeScale) return
+        timeScale = rate
+        lastTick = game.runtime()
     }
 
     //% block="clear moving blocks" group="Physics"
@@ -236,7 +266,7 @@ namespace Arcade3D {
 
     //% block="multiply all moving block speeds by $factor" group="Physics"
     export function scaleVelocities(factor: number) {
-        for (let b of bodies) for (let k = 0; k < 3; k++) b.v[k] *= factor
+        for (let b of bodies) if (b.enabled) for (let k = 0; k < 3; k++) b.v[k] *= factor
     }
 
     //% block="moving block count" group="Physics"
@@ -250,9 +280,9 @@ namespace Arcade3D {
     }
 
     export function depthAt(x: number,y: number): number {
-        if (x < 0 || y < 0 || x >= SCREEN_W || y >= SCREEN_H || !depthBuffer.length) return 1e6
+        if (x < 0 || y < 0 || x >= SCREEN_W || y >= SCREEN_H || !depthBuffer.length) return 1000000
         let d = depthBuffer[Math.floor(y)*SCREEN_W+Math.floor(x)]
-        return d > 0 ? 1/d : 1e6
+        return d > 0 ? 1/d : 1000000
     }
 
     // Kick-drift-kick integration with a small softened core.
@@ -279,19 +309,26 @@ namespace Arcade3D {
             }
         }
         let sign = b.p[axis] >= a.p[axis] ? 1 : -1
-        let wa = 1/a.mass
-        let wb = 1/b.mass
+        if (!a.enabled && !b.enabled) return
+        let wa = a.enabled ? 1/a.mass : 0
+        let wb = b.enabled ? 1/b.mass : 0
         let gap = overlap*sign/(wa+wb)
-        a.p[axis] -= gap*wa
-        b.p[axis] += gap*wb
+        let ax = a.p[axis]
+        let bx = b.p[axis]
+        a.p[axis] = ax-gap*wa
+        b.p[axis] = bx+gap*wb
         if (hitsTerrain(a)) {
-            a.p[axis] += gap*wa
-            b.p[axis] += gap*wa
+            a.p[axis] = ax
+            if (b.enabled) b.p[axis] = bx+overlap*sign
         } else if (hitsTerrain(b)) {
-            b.p[axis] -= gap*wb
-            a.p[axis] -= gap*wb
+            b.p[axis] = bx
+            if (a.enabled) a.p[axis] = ax-overlap*sign
         }
-        let speed = (a.v[axis]-b.v[axis])*sign
+        if (hitsTerrain(a)) a.p[axis] = ax
+        if (hitsTerrain(b)) b.p[axis] = bx
+        let va = a.enabled ? a.v[axis] : 0
+        let vb = b.enabled ? b.v[axis] : 0
+        let speed = (va-vb)*sign
         if (speed <= 0) return
         let force = (1+(speed < 0.4 ? 0 : restitution))*speed*sign/(wa+wb)
         a.v[axis] -= force*wa
@@ -309,6 +346,7 @@ namespace Arcade3D {
     function simulate(dt: number) {
         for (let i = bodies.length-1; i >= 0; i--) {
             let b = bodies[i]
+            if (!b.enabled) continue
             if (!swallowed(b)) {
                 kick(b,dt/2)
                 for (let k = 0; k < 3; k++) {
@@ -342,7 +380,11 @@ namespace Arcade3D {
 
     function tickPhysics() {
         let now = game.runtime()
-        remainder += clamp((now-lastTick)/1000,0,0.2)
+        if (!physicsEnabled || timeScale == 0) {
+            lastTick = now
+            return
+        }
+        remainder += clamp((now-lastTick)/1000,0,0.2)*timeScale
         lastTick = now
         if (bodies.length == 0) {
             remainder = 0
@@ -350,7 +392,7 @@ namespace Arcade3D {
         }
         while (remainder >= 1/60) {
             let maxSpeed = 0
-            for (let b of bodies) for (let k = 0; k < 3; k++) maxSpeed = Math.max(maxSpeed,Math.abs(b.v[k]))
+            for (let b of bodies) if (b.enabled) for (let k = 0; k < 3; k++) maxSpeed = Math.max(maxSpeed,Math.abs(b.v[k]))
             let n = clamp(Math.ceil(maxSpeed/24),1,8)
             for (let s = 0; s < n; s++) simulate(1/(60*n))
             remainder -= 1/60
