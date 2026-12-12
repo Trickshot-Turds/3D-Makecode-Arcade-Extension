@@ -1,13 +1,18 @@
 
 {
     "name": "3darcade",
-    "version": "0.3.0",
-    "description": "A reusable XYZ voxel engine for MakeCode Arcade",
+    "version": "0.3.1",
+    "description": "3DArcade - A reusable 3D voxel engine for MakeCode Arcade",
+    "license": "MIT",
     "dependencies": {
         "device": "*"
     },
     "files": [
         "main.ts"
     ],
-    "public": true
+    "public": true,
+    "supportedTargets": [
+        "arcade"
+    ],
+    "preferredEditor": "tsprj"
 }
