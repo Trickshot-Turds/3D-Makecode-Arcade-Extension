@@ -1,4 +1,3 @@
-
 /**
  * 3DArcade
  * Reusable XYZ voxel engine for MakeCode Arcade
@@ -76,10 +75,47 @@ namespace Arcade3D {
     let running = false
     let updateInstalled = false
 
-    let world: any = {}
-    let materialColors: any = {}
-    let materialTextures: any = {}
-    let materialScales: any = {}
+    class Chunk {
+        x: number
+        y: number
+        z: number
+        cells: number[]
+        count: number
+        constructor(x: number, y: number, z: number) {
+            this.x = x
+            this.y = y
+            this.z = z
+            this.cells = []
+            this.count = 0
+            for (let i = 0; i < 512; i++) this.cells.push(0)
+        }
+    }
+    interface Point {
+        x: number
+        y: number
+        z: number
+    }
+    let chunks: Chunk[] = []
+    let lastChunk: Chunk = null
+    let voxelCount = 0
+    let mesh: number[] = []
+    let dirty = true
+    let changed = true
+    let previous: Image = null
+    let ids: number[] = []
+    let materialColors: number[] = []
+    let materialTextures: TextureStyle[] = []
+    let materialScales: number[] = []
+
+    function slot(id: number): number {
+        let index = ids.indexOf(id)
+        if (index >= 0) return index
+        ids.push(id)
+        materialColors.push(13)
+        materialTextures.push(TextureStyle.Solid)
+        materialScales.push(4)
+        return ids.length - 1
+    }
 
     let framebuffer = image.create(SCREEN_W, SCREEN_H)
     let depthBuffer: number[] = []
@@ -112,48 +148,71 @@ namespace Arcade3D {
         return Math.max(low, Math.min(high, value))
     }
 
-    function blockKey(x: number, y: number, z: number): string {
-        return Math.floor(x) + "," +
-            Math.floor(y) + "," +
-            Math.floor(z)
+    function lookup(x: number, y: number, z: number, create: boolean): Chunk {
+        let a = Math.floor(x / 8) * 8
+        let b = Math.floor(y / 8) * 8
+        let c = Math.floor(z / 8) * 8
+        if (lastChunk && lastChunk.x == a && lastChunk.y == b && lastChunk.z == c) return lastChunk
+        for (let part of chunks) {
+            if (part.x == a && part.y == b && part.z == c) {
+                lastChunk = part
+                return part
+            }
+        }
+        if (!create) return null
+        lastChunk = new Chunk(a, b, c)
+        chunks.push(lastChunk)
+        return lastChunk
+    }
+
+    function offset(p: Chunk, x: number, y: number, z: number): number {
+        return Math.floor(x) - p.x + 8 * (Math.floor(y) - p.y) + 64 * (Math.floor(z) - p.z)
     }
 
     function readBlock(x: number, y: number, z: number): number {
-        let value = world[blockKey(x, y, z)]
-
-        if (value == undefined) {
-            return AIR
-        }
-
-        return value
+        let p = lookup(x, y, z, false)
+        if (!p) return AIR
+        return p.cells[offset(p, x, y, z)]
     }
 
     function writeBlock(x: number, y: number, z: number, material: number) {
-        let key = blockKey(x, y, z)
-
-        if (material <= AIR) {
-            world[key] = AIR
-        } else {
-            world[key] = Math.floor(material)
+        let id = Math.max(0, Math.floor(material))
+        let p = lookup(x, y, z, id > 0)
+        if (!p) return
+        let i = offset(p, x, y, z)
+        if (p.cells[i] == id) return
+        let delta = id == 0 ? -1 : (p.cells[i] == 0 ? 1 : 0)
+        p.cells[i] = id
+        voxelCount += delta
+        p.count += delta
+        if (p.count == 0) {
+            chunks.removeAt(chunks.indexOf(p))
+            lastChunk = null
         }
+        dirty = true
+        changed = true
     }
-
-    // ==================================================
-    // WORLD BLOCKS
-    // ==================================================
 
     //% block="create 3D world"
     //% blockId=arcade3d_create_world
     //% group="World"
     export function createWorld() {
-        world = {}
+        chunks = []
+        lastChunk = null
+        voxelCount = 0
+        dirty = true
+        changed = true
     }
 
     //% block="clear 3D world"
     //% blockId=arcade3d_clear_world
     //% group="World"
     export function clearWorld() {
-        world = {}
+        chunks = []
+        lastChunk = null
+        voxelCount = 0
+        dirty = true
+        changed = true
 
         if (running) {
             render()
@@ -169,6 +228,7 @@ namespace Arcade3D {
         z: number,
         material: number
     ) {
+        changed = true
         writeBlock(x, y, z, material)
     }
 
@@ -194,12 +254,12 @@ namespace Arcade3D {
         x2: number, y2: number, z2: number,
         material: number
     ) {
-        let minX = Math.min(x1, x2)
-        let maxX = Math.max(x1, x2)
-        let minY = Math.min(y1, y2)
-        let maxY = Math.max(y1, y2)
-        let minZ = Math.min(z1, z2)
-        let maxZ = Math.max(z1, z2)
+        let minX = Math.min(Math.floor(x1), Math.floor(x2))
+        let maxX = Math.max(Math.floor(x1), Math.floor(x2))
+        let minY = Math.min(Math.floor(y1), Math.floor(y2))
+        let maxY = Math.max(Math.floor(y1), Math.floor(y2))
+        let minZ = Math.min(Math.floor(z1), Math.floor(z2))
+        let maxZ = Math.max(Math.floor(z1), Math.floor(z2))
 
         for (let x = minX; x <= maxX; x++) {
             for (let y = minY; y <= maxY; y++) {
@@ -215,6 +275,7 @@ namespace Arcade3D {
     // ==================================================
 
     function initializeMaterials() {
+        for (let i = 0; i <= 11; i++) slot(i)
         materialColors[GRASS] = 7
         materialColors[DIRT] = 4
         materialColors[STONE] = 13
@@ -234,7 +295,7 @@ namespace Arcade3D {
     }
 
     function getMaterialColor(material: number): number {
-        let value = materialColors[material]
+        let value = materialColors[slot(material)]
 
         if (value == undefined) {
             return 13
@@ -247,7 +308,8 @@ namespace Arcade3D {
     //% blockId=arcade3d_material_color
     //% group="Materials"
     export function setMaterialColor(material: number, color: number) {
-        materialColors[material] = clamp(Math.floor(color), 1, 15)
+        changed = true
+        materialColors[slot(material)] = clamp(Math.floor(color), 1, 15)
     }
 
     // ==================================================
@@ -261,14 +323,16 @@ namespace Arcade3D {
         material: number,
         style: TextureStyle
     ) {
-        materialTextures[material] = style
+        changed = true
+        materialTextures[slot(material)] = style
     }
 
     //% block="set material $material texture scale to $scale"
     //% blockId=arcade3d_texture_scale
     //% group="Textures"
     export function setTextureScale(material: number, scale: number) {
-        materialScales[material] = clamp(Math.floor(scale), 1, 16)
+        changed = true
+        materialScales[slot(material)] = clamp(Math.floor(scale), 1, 16)
     }
 
     function texturePixel(
@@ -337,7 +401,7 @@ namespace Arcade3D {
     // CAMERA
     // ==================================================
 
-    function transformPoint(x: number, y: number, z: number): any {
+    function transformPoint(x: number, y: number, z: number): Point {
         let dx = x - cameraX
         let dy = y - cameraY
         let dz = z - cameraZ
@@ -360,7 +424,7 @@ namespace Arcade3D {
         }
     }
 
-    function projectPoint(point: any): any {
+    function projectPoint(point: Point): Point {
         let scale = FOCAL_LENGTH * fieldOfView / point.z
 
         return {
@@ -374,6 +438,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_camera_position
     //% group="Camera"
     export function setCameraPosition(x: number, y: number, z: number) {
+        changed = true
         cameraX = x
         cameraY = y
         cameraZ = z
@@ -383,6 +448,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_camera_rotation
     //% group="Camera"
     export function setCameraRotation(yaw: number, pitch: number) {
+        changed = true
         cameraYaw = yaw
         cameraPitch = clamp(pitch, -1.4, 1.4)
     }
@@ -395,6 +461,7 @@ namespace Arcade3D {
         sideways: number,
         vertical: number
     ) {
+        changed = true
         cameraX += Math.sin(cameraYaw) * forward +
             Math.cos(cameraYaw) * sideways
 
@@ -408,6 +475,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_field_of_view
     //% group="Camera"
     export function setFieldOfView(value: number) {
+        changed = true
         fieldOfView = clamp(value, 0.3, 2)
     }
 
@@ -416,10 +484,10 @@ namespace Arcade3D {
     // ==================================================
 
     function clearDepthBuffer() {
-        depthBuffer = []
-
-        for (let i = 0; i < SCREEN_W * SCREEN_H; i++) {
-            depthBuffer.push(999999)
+        if (depthBuffer.length == 0) {
+            for (let i = 0; i < SCREEN_W * SCREEN_H; i++) depthBuffer.push(0)
+        } else {
+            for (let i = 0; i < depthBuffer.length; i++) depthBuffer[i] = 0
         }
     }
 
@@ -436,21 +504,29 @@ namespace Arcade3D {
             (py - ay) * (bx - ax)
     }
 
-    function drawTriangle(
-        a: any,
-        b: any,
-        c: any,
-        color: number
-    ) {
-        // Near-plane clipping is not implemented in this version.
-        if (
-            a.z <= NEAR_PLANE ||
-            b.z <= NEAR_PLANE ||
-            c.z <= NEAR_PLANE
-        ) {
+    function intersect(a: Point, b: Point): Point {
+        let t = (NEAR_PLANE - a.z) / (b.z - a.z)
+        return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: NEAR_PLANE }
+    }
+
+    // Clip only triangles straddling the near plane.
+    function drawTriangle(a: Point, b: Point, c: Point, color: number) {
+        if (a.z >= NEAR_PLANE && b.z >= NEAR_PLANE && c.z >= NEAR_PLANE) {
+            raster(a, b, c, color)
             return
         }
+        if (a.z < NEAR_PLANE && b.z < NEAR_PLANE && c.z < NEAR_PLANE) return
+        let poly: Point[] = []
+        let prev = c
+        for (let next of [a, b, c]) {
+            if ((prev.z >= NEAR_PLANE) != (next.z >= NEAR_PLANE)) poly.push(intersect(prev, next))
+            if (next.z >= NEAR_PLANE) poly.push(next)
+            prev = next
+        }
+        for (let i = 2; i < poly.length; i++) raster(poly[0], poly[i - 1], poly[i], color)
+    }
 
+    function raster(a: Point, b: Point, c: Point, color: number) {
         let p1 = projectPoint(a)
         let p2 = projectPoint(b)
         let p3 = projectPoint(c)
@@ -511,10 +587,10 @@ namespace Arcade3D {
                         w3 / p3.z
 
                     if (inverseZ > 0) {
-                        let z = 1 / inverseZ
+                        let z = inverseZ
                         let index = y * SCREEN_W + x
 
-                        if (z < depthBuffer[index]) {
+                        if (z > depthBuffer[index]) {
                             depthBuffer[index] = z
 
                             framebuffer.setPixel(
@@ -606,7 +682,7 @@ namespace Arcade3D {
         let brightness = ambientLight +
             direct * directionalStrength
 
-        if (isVoxelShadowed(x, y, z)) {
+        if (direct > 0 && isVoxelShadowed(x, y, z)) {
             brightness = ambientLight
         }
 
@@ -633,6 +709,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_set_ambient
     //% group="Lighting"
     export function setAmbientLight(value: number) {
+        changed = true
         ambientLight = clamp(value, 0, 1)
     }
 
@@ -640,6 +717,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_set_directional_strength
     //% group="Lighting"
     export function setDirectionalLightStrength(value: number) {
+        changed = true
         directionalStrength = clamp(value, 0, 1)
     }
 
@@ -651,6 +729,7 @@ namespace Arcade3D {
         y: number,
         z: number
     ) {
+        changed = true
         let length = Math.sqrt(x * x + y * y + z * z)
 
         if (length > 0) {
@@ -664,6 +743,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_set_shadows
     //% group="Lighting"
     export function setShadows(enabled: boolean) {
+        changed = true
         shadowsEnabled = enabled
     }
 
@@ -826,13 +906,13 @@ namespace Arcade3D {
             centerZ
         )
 
-        activeTexture = materialTextures[material]
+        activeTexture = materialTextures[slot(material)]
 
         if (activeTexture == undefined) {
             activeTexture = TextureStyle.Solid
         }
 
-        activeTextureScale = materialScales[material]
+        activeTextureScale = materialScales[slot(material)]
 
         if (activeTextureScale == undefined) {
             activeTextureScale = 4
@@ -886,8 +966,8 @@ namespace Arcade3D {
 
         // The final slice exposes the positive outer boundary.
         for (
-            let slice = sliceMin;
-            slice <= sliceMax + 1;
+            let slice = sliceMin + (sign > 0 ? 1 : 0);
+            slice <= sliceMax + (sign > 0 ? 1 : 0);
             slice++
         ) {
             let mask: number[] = []
@@ -975,114 +1055,46 @@ namespace Arcade3D {
                         }
                     }
 
-                    let plane = slice
-
-                    if (sign < 0) {
-                        plane = slice
-                    }
-
-                    drawGreedyRectangle(
-                        axis,
-                        sign,
-                        plane,
-                        u + uMin,
-                        v + vMin,
-                        rectangleWidth,
-                        rectangleHeight,
-                        material
-                    )
+                    mesh.push(axis)
+                    mesh.push(sign)
+                    mesh.push(slice)
+                    mesh.push(u + uMin)
+                    mesh.push(v + vMin)
+                    mesh.push(rectangleWidth)
+                    mesh.push(rectangleHeight)
+                    mesh.push(material)
                 }
             }
         }
     }
 
     function renderGreedyWorld() {
-        let minX = 999999
-        let minY = 999999
-        let minZ = 999999
-
-        let maxX = -999999
-        let maxY = -999999
-        let maxZ = -999999
-
-        let found = false
-
-        // Find occupied world bounds.
-        for (let key in world) {
-            let material = world[key]
-
-            if (material != undefined && material != AIR) {
-                let parts = key.split(",")
-
-                let x = parseInt(parts[0])
-                let y = parseInt(parts[1])
-                let z = parseInt(parts[2])
-
-                minX = Math.min(minX, x)
-                minY = Math.min(minY, y)
-                minZ = Math.min(minZ, z)
-
-                maxX = Math.max(maxX, x)
-                maxY = Math.max(maxY, y)
-                maxZ = Math.max(maxZ, z)
-
-                found = true
+        if (dirty) {
+            mesh = []
+            for (let p of chunks) {
+                for (let axis = 0; axis < 3; axis++) {
+                    for (let sign = -1; sign <= 1; sign += 2) {
+                        renderGreedyDirection(axis, sign, p.x, p.x + 7, p.y, p.y + 7, p.z, p.z + 7)
+                    }
+                }
             }
+            dirty = false
         }
-
-        if (!found) {
-            return
+        for (let i = 0; i < mesh.length; i += 8) {
+            let axis = mesh[i]
+            let eye = axis == 0 ? cameraX : (axis == 1 ? cameraY : cameraZ)
+            if ((eye - mesh[i + 2]) * mesh[i + 1] <= 0) continue
+            drawGreedyRectangle(axis, mesh[i+1], mesh[i+2], mesh[i+3], mesh[i+4], mesh[i+5], mesh[i+6], mesh[i+7])
         }
-
-        // Both face directions on all three axes.
-        renderGreedyDirection(
-            0, 1,
-            minX, maxX, minY, maxY, minZ, maxZ
-        )
-
-        renderGreedyDirection(
-            0, -1,
-            minX, maxX, minY, maxY, minZ, maxZ
-        )
-
-        renderGreedyDirection(
-            1, 1,
-            minX, maxX, minY, maxY, minZ, maxZ
-        )
-
-        renderGreedyDirection(
-            1, -1,
-            minX, maxX, minY, maxY, minZ, maxZ
-        )
-
-        renderGreedyDirection(
-            2, 1,
-            minX, maxX, minY, maxY, minZ, maxZ
-        )
-
-        renderGreedyDirection(
-            2, -1,
-            minX, maxX, minY, maxY, minZ, maxZ
-        )
     }
-
-    // ==================================================
-    // RENDERING MODE
-    // ==================================================
 
     //% block="change rendering to $newMode"
     //% blockId=arcade3d_change_rendering
     //% group="Rendering"
     //% weight=120
     export function changeRendering(newMode: RenderMode) {
-        mode = newMode
-
-        if (mode == RenderMode.TwoD) {
-            running = false
-        } else {
-            running = true
-            render()
-        }
+        if (newMode == RenderMode.ThreeD) start()
+        else stop()
     }
 
     //% block="get rendering mode"
@@ -1100,6 +1112,7 @@ namespace Arcade3D {
             return
         }
 
+        changed = false
         framebuffer.fill(0)
         clearDepthBuffer()
         renderGreedyWorld()
@@ -1115,6 +1128,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_start
     //% group="Engine"
     export function start() {
+        if (!running) previous = scene.backgroundImage()
         mode = RenderMode.ThreeD
         running = true
 
@@ -1122,7 +1136,7 @@ namespace Arcade3D {
             updateInstalled = true
 
             game.onUpdateInterval(100, function () {
-                if (running && mode == RenderMode.ThreeD) {
+                if (changed && running && mode == RenderMode.ThreeD) {
                     render()
                 }
             })
@@ -1135,6 +1149,9 @@ namespace Arcade3D {
     //% blockId=arcade3d_stop
     //% group="Engine"
     export function stop() {
+        if (running && previous) scene.setBackgroundImage(previous)
+        previous = null
+        mode = RenderMode.TwoD
         running = false
     }
 
@@ -1153,15 +1170,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_voxel_count
     //% group="Information"
     export function getVoxelCount(): number {
-        let count = 0
-
-        for (let key in world) {
-            if (world[key] != undefined && world[key] != AIR) {
-                count++
-            }
-        }
-
-        return count
+        return voxelCount
     }
 
     //% block="get camera X"
