@@ -1,152 +1,49 @@
 
-//% color="#397CC5" icon="\uf1b2" weight=100
+/**
+ * 3DArcade v0.6
+ * XYZ voxel engine with software triangle rasterization.
+ */
+
+//% color="#3978B9"
+//% weight=100
+//% icon="\uf1b2"
+//% block="3DArcade"
 namespace Arcade3D {
 
     // ==========================================
-    // 3DARCADE VOXEL ENGINE
-    // Version 0.3.1
-    // ==========================================
-
-    const SCREEN_WIDTH = 160
-    const SCREEN_HEIGHT = 120
-
-    const RENDER_WIDTH = 80
-    const RENDER_HEIGHT = 60
-
-    const CHUNK_SIZE = 16
-    const MAX_STEPS = 48
-    const MAX_DISTANCE = 45
-
-    // ==========================================
-    // BLOCK TYPES
+    // MATERIALS
     // ==========================================
 
     export const AIR = 0
-    export const GRASS = 1
-    export const DIRT = 2
-    export const STONE = 3
-    export const SAND = 4
-    export const WOOD = 5
-    export const LEAVES = 6
-    export const WATER = 7
+    export const GRASS = 2
+    export const DIRT = 4
+    export const STONE = 5
+    export const SAND = 6
+    export const WOOD = 7
+    export const LEAVES = 3
+    export const WATER = 9
     export const BRICK = 8
-    export const GLASS = 9
+    export const GLASS = 10
 
     // ==========================================
-    // WORLD STORAGE
+    // ENGINE SETTINGS
     // ==========================================
+
+    const SCREEN_W = 160
+    const SCREEN_H = 120
+    const FOCAL_LENGTH = 80
+    const NEAR_PLANE = 0.2
 
     let blocks: any = {}
-    let worldReady = false
 
-    function getKey(x: number, y: number, z: number): string {
-        let cx = Math.floor(x / CHUNK_SIZE)
-        let cy = Math.floor(y / CHUNK_SIZE)
-        let cz = Math.floor(z / CHUNK_SIZE)
+    let framebuffer = image.create(
+        SCREEN_W,
+        SCREEN_H
+    )
 
-        let lx = x - cx * CHUNK_SIZE
-        let ly = y - cy * CHUNK_SIZE
-        let lz = z - cz * CHUNK_SIZE
+    let depthBuffer: number[] = []
 
-        return cx + "," + cy + "," + cz + ":" +
-            lx + "," + ly + "," + lz
-    }
-
-    function readBlock(x: number, y: number, z: number): number {
-        let value = blocks[getKey(x, y, z)]
-
-        if (value == undefined) {
-            return AIR
-        }
-
-        return value
-    }
-
-    function writeBlock(x: number, y: number, z: number, id: number) {
-        let key = getKey(x, y, z)
-
-        if (id <= AIR) {
-            delete blocks[key]
-        } else {
-            blocks[key] = id
-        }
-    }
-
-    //% block="create 3D world"
-    //% blockId=arcade3d_create_world
-    //% group="World"
-    //% weight=100
-    export function createWorld() {
-        blocks = {}
-        worldReady = true
-    }
-
-    //% block="clear 3D world"
-    //% blockId=arcade3d_clear_world
-    //% group="World"
-    //% weight=90
-    export function clearWorld() {
-        blocks = {}
-        worldReady = true
-    }
-
-    //% block="set block at x $x y $y z $z to block $id"
-    //% blockId=arcade3d_set_block
-    //% group="World"
-    //% weight=80
-    export function setBlock(
-        x: number,
-        y: number,
-        z: number,
-        id: number
-    ) {
-        if (!worldReady) {
-            createWorld()
-        }
-
-        writeBlock(x, y, z, id)
-    }
-
-    //% block="get block at x $x y $y z $z"
-    //% blockId=arcade3d_get_block
-    //% group="World"
-    //% weight=70
-    export function getBlock(
-        x: number,
-        y: number,
-        z: number
-    ): number {
-        return readBlock(x, y, z)
-    }
-
-    //% block="fill box from x $x1 y $y1 z $z1 to x $x2 y $y2 z $z2 with block $id"
-    //% blockId=arcade3d_fill_box
-    //% group="World"
-    //% weight=60
-    export function fillBox(
-        x1: number,
-        y1: number,
-        z1: number,
-        x2: number,
-        y2: number,
-        z2: number,
-        id: number
-    ) {
-        let minX = Math.min(x1, x2)
-        let maxX = Math.max(x1, x2)
-        let minY = Math.min(y1, y2)
-        let maxY = Math.max(y1, y2)
-        let minZ = Math.min(z1, z2)
-        let maxZ = Math.max(z1, z2)
-
-        for (let x = minX; x <= maxX; x++) {
-            for (let y = minY; y <= maxY; y++) {
-                for (let z = minZ; z <= maxZ; z++) {
-                    writeBlock(x, y, z, id)
-                }
-            }
-        }
-    }
+    let engineRunning = false
 
     // ==========================================
     // CAMERA
@@ -159,12 +56,539 @@ namespace Arcade3D {
     let cameraYaw = 0
     let cameraPitch = 0
 
-    let fov = 1.0
+    let fieldOfView = 1
+
+    // ==========================================
+    // LIGHTING
+    // ==========================================
+
+    let ambientLight = 0.5
+
+    let sunX = -0.5
+    let sunY = 0.8
+    let sunZ = -0.4
+
+    // ==========================================
+    // VOXEL STORAGE
+    // ==========================================
+
+    function voxelKey(
+        x: number,
+        y: number,
+        z: number
+    ): string {
+        return Math.floor(x) + "," +
+            Math.floor(y) + "," +
+            Math.floor(z)
+    }
+
+    function readBlock(
+        x: number,
+        y: number,
+        z: number
+    ): number {
+        let value = blocks[voxelKey(x, y, z)]
+
+        if (value == undefined) {
+            return AIR
+        }
+
+        return value
+    }
+
+    function writeBlock(
+        x: number,
+        y: number,
+        z: number,
+        id: number
+    ) {
+        let key = voxelKey(x, y, z)
+
+        if (id <= AIR) {
+            delete blocks[key]
+        } else {
+            blocks[key] = id
+        }
+    }
+
+    // ==========================================
+    // WORLD BLOCKS
+    // ==========================================
+
+    //% block="create 3D world"
+    //% blockId=arcade3d_create_world
+    //% group="World"
+    //% weight=100
+    export function createWorld() {
+        blocks = {}
+    }
+
+    //% block="clear 3D world"
+    //% blockId=arcade3d_clear_world
+    //% group="World"
+    export function clearWorld() {
+        createWorld()
+    }
+
+    //% block="set block at x $x y $y z $z to $id"
+    //% blockId=arcade3d_set_block
+    //% group="World Blocks"
+    //% weight=100
+    export function setBlock(
+        x: number,
+        y: number,
+        z: number,
+        id: number
+    ) {
+        writeBlock(x, y, z, id)
+    }
+
+    //% block="remove block at x $x y $y z $z"
+    //% blockId=arcade3d_remove_block
+    //% group="World Blocks"
+    export function removeBlock(
+        x: number,
+        y: number,
+        z: number
+    ) {
+        writeBlock(x, y, z, AIR)
+    }
+
+    //% block="get block at x $x y $y z $z"
+    //% blockId=arcade3d_get_block
+    //% group="World Blocks"
+    export function getBlock(
+        x: number,
+        y: number,
+        z: number
+    ): number {
+        return readBlock(x, y, z)
+    }
+
+    //% block="fill box from x $x1 y $y1 z $z1 to x $x2 y $y2 z $z2 with block $id"
+    //% blockId=arcade3d_fill_box
+    //% group="World Blocks"
+    export function fillBox(
+        x1: number, y1: number, z1: number,
+        x2: number, y2: number, z2: number,
+        id: number
+    ) {
+        for (let x = Math.min(x1, x2);
+            x <= Math.max(x1, x2); x++) {
+
+            for (let y = Math.min(y1, y2);
+                y <= Math.max(y1, y2); y++) {
+
+                for (let z = Math.min(z1, z2);
+                    z <= Math.max(z1, z2); z++) {
+
+                    writeBlock(x, y, z, id)
+                }
+            }
+        }
+    }
+
+    // ==========================================
+    // CAMERA TRANSFORMATION
+    // ==========================================
+
+    function transformPoint(
+        x: number,
+        y: number,
+        z: number
+    ): any {
+
+        let dx = x - cameraX
+        let dy = y - cameraY
+        let dz = z - cameraZ
+
+        let cy = Math.cos(cameraYaw)
+        let sy = Math.sin(cameraYaw)
+
+        let cp = Math.cos(cameraPitch)
+        let sp = Math.sin(cameraPitch)
+
+        let rotatedX = dx * cy - dz * sy
+        let rotatedZ = dx * sy + dz * cy
+
+        let rotatedY = dy * cp - rotatedZ * sp
+
+        let finalZ = dy * sp + rotatedZ * cp
+
+        return {
+            x: rotatedX,
+            y: rotatedY,
+            z: finalZ
+        }
+    }
+
+    // ==========================================
+    // PERSPECTIVE PROJECTION
+    // ==========================================
+
+    function projectVertex(v: any): any {
+
+        let scale = FOCAL_LENGTH * fieldOfView / v.z
+
+        return {
+            x: SCREEN_W / 2 + v.x * scale,
+            y: SCREEN_H / 2 - v.y * scale,
+            z: v.z
+        }
+    }
+
+    // ==========================================
+    // TRIANGLE MATHEMATICS
+    // ==========================================
+
+    function edge(
+        ax: number,
+        ay: number,
+        bx: number,
+        by: number,
+        px: number,
+        py: number
+    ): number {
+
+        return (px - ax) * (by - ay) -
+            (py - ay) * (bx - ax)
+    }
+
+    // ==========================================
+    // DEPTH BUFFER
+    // ==========================================
+
+    function clearDepth() {
+
+        depthBuffer = []
+
+        for (let i = 0;
+            i < SCREEN_W * SCREEN_H; i++) {
+
+            depthBuffer.push(999999)
+        }
+    }
+
+    // ==========================================
+    // TRIANGLE RASTERIZER
+    // ==========================================
+
+    function drawTriangle(
+        a: any,
+        b: any,
+        c: any,
+        color: number
+    ) {
+
+        // Reject triangles behind the camera.
+        // Near-plane clipping is not implemented yet.
+
+        if (
+            a.z <= NEAR_PLANE ||
+            b.z <= NEAR_PLANE ||
+            c.z <= NEAR_PLANE
+        ) {
+            return
+        }
+
+        let p1 = projectVertex(a)
+        let p2 = projectVertex(b)
+        let p3 = projectVertex(c)
+
+        let minX = Math.max(0, Math.floor(
+            Math.min(p1.x, p2.x, p3.x)
+        ))
+
+        let maxX = Math.min(159, Math.ceil(
+            Math.max(p1.x, p2.x, p3.x)
+        ))
+
+        let minY = Math.max(0, Math.floor(
+            Math.min(p1.y, p2.y, p3.y)
+        ))
+
+        let maxY = Math.min(119, Math.ceil(
+            Math.max(p1.y, p2.y, p3.y)
+        ))
+
+        let area = edge(
+            p1.x, p1.y,
+            p2.x, p2.y,
+            p3.x, p3.y
+        )
+
+        if (Math.abs(area) < 0.001) {
+            return
+        }
+
+        for (let y = minY; y <= maxY; y++) {
+
+            for (let x = minX; x <= maxX; x++) {
+
+                let px = x + 0.5
+                let py = y + 0.5
+
+                let w1 = edge(
+                    p2.x, p2.y,
+                    p3.x, p3.y,
+                    px, py
+                ) / area
+
+                let w2 = edge(
+                    p3.x, p3.y,
+                    p1.x, p1.y,
+                    px, py
+                ) / area
+
+                let w3 = 1 - w1 - w2
+
+                if (
+                    w1 >= 0 &&
+                    w2 >= 0 &&
+                    w3 >= 0
+                ) {
+
+                    // Perspective-correct depth interpolation.
+                    let inverseDepth =
+                        w1 / p1.z +
+                        w2 / p2.z +
+                        w3 / p3.z
+
+                    if (inverseDepth <= 0) {
+                        continue
+                    }
+
+                    let depth = 1 / inverseDepth
+
+                    let index = y * SCREEN_W + x
+
+                    if (depth < depthBuffer[index]) {
+
+                        depthBuffer[index] = depth
+
+                        framebuffer.setPixel(
+                            x,
+                            y,
+                            color
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // ==========================================
+    // QUAD TO TRIANGLE CONVERSION
+    // ==========================================
+
+    function drawQuad(
+        x1: number, y1: number, z1: number,
+        x2: number, y2: number, z2: number,
+        x3: number, y3: number, z3: number,
+        x4: number, y4: number, z4: number,
+        color: number
+    ) {
+
+        let a = transformPoint(x1, y1, z1)
+        let b = transformPoint(x2, y2, z2)
+        let c = transformPoint(x3, y3, z3)
+        let d = transformPoint(x4, y4, z4)
+
+        // Every quad becomes two triangles.
+
+        drawTriangle(a, b, c, color)
+        drawTriangle(a, c, d, color)
+    }
+
+    // ==========================================
+    // BASIC FACE LIGHTING
+    // ==========================================
+
+    function faceColor(
+        material: number,
+        face: number
+    ): number {
+
+        let brightness = ambientLight
+
+        if (face == 2) {
+            brightness += 0.4
+        } else if (face == 3) {
+            brightness -= 0.25
+        } else {
+            brightness += 0.1
+        }
+
+        if (brightness > 1) {
+            brightness = 1
+        }
+
+        if (brightness < 0.2) {
+            brightness = 0.2
+        }
+
+        // Approximate palette shading.
+        let result = Math.round(material * brightness)
+
+        return Math.max(1, Math.min(15, result))
+    }
+
+    // ==========================================
+    // VOXEL FACE RENDERING
+    // ==========================================
+
+    function drawVoxelFace(
+        x: number,
+        y: number,
+        z: number,
+        face: number,
+        material: number
+    ) {
+
+        let color = faceColor(material, face)
+
+        // Positive X face
+        if (face == 0) {
+
+            drawQuad(
+                x + 1, y, z,
+                x + 1, y + 1, z,
+                x + 1, y + 1, z + 1,
+                x + 1, y, z + 1,
+                color
+            )
+
+        // Negative X face
+        } else if (face == 1) {
+
+            drawQuad(
+                x, y, z + 1,
+                x, y + 1, z + 1,
+                x, y + 1, z,
+                x, y, z,
+                color
+            )
+
+        // Positive Y face
+        } else if (face == 2) {
+
+            drawQuad(
+                x, y + 1, z,
+                x, y + 1, z + 1,
+                x + 1, y + 1, z + 1,
+                x + 1, y + 1, z,
+                color
+            )
+
+        // Negative Y face
+        } else if (face == 3) {
+
+            drawQuad(
+                x, y, z + 1,
+                x, y, z,
+                x + 1, y, z,
+                x + 1, y, z + 1,
+                color
+            )
+
+        // Positive Z face
+        } else if (face == 4) {
+
+            drawQuad(
+                x + 1, y, z + 1,
+                x + 1, y + 1, z + 1,
+                x, y + 1, z + 1,
+                x, y, z + 1,
+                color
+            )
+
+        // Negative Z face
+        } else {
+
+            drawQuad(
+                x, y, z,
+                x, y + 1, z,
+                x + 1, y + 1, z,
+                x + 1, y, z,
+                color
+            )
+        }
+    }
+
+    // ==========================================
+    // EXPOSED FACE CHECKING
+    // ==========================================
+
+    function drawVoxel(
+        x: number,
+        y: number,
+        z: number,
+        material: number
+    ) {
+
+        if (readBlock(x + 1, y, z) == AIR) {
+            drawVoxelFace(x, y, z, 0, material)
+        }
+
+        if (readBlock(x - 1, y, z) == AIR) {
+            drawVoxelFace(x, y, z, 1, material)
+        }
+
+        if (readBlock(x, y + 1, z) == AIR) {
+            drawVoxelFace(x, y, z, 2, material)
+        }
+
+        if (readBlock(x, y - 1, z) == AIR) {
+            drawVoxelFace(x, y, z, 3, material)
+        }
+
+        if (readBlock(x, y, z + 1) == AIR) {
+            drawVoxelFace(x, y, z, 4, material)
+        }
+
+        if (readBlock(x, y, z - 1) == AIR) {
+            drawVoxelFace(x, y, z, 5, material)
+        }
+    }
+
+    // ==========================================
+    // MAIN RENDERER
+    // ==========================================
+
+    //% block="render 3D world"
+    //% blockId=arcade3d_render
+    //% group="Rendering"
+    //% weight=100
+    export function render() {
+
+        framebuffer.fill(0)
+        clearDepth()
+
+        for (let key in blocks) {
+
+            let parts = key.split(",")
+
+            let x = parseInt(parts[0])
+            let y = parseInt(parts[1])
+            let z = parseInt(parts[2])
+
+            let material = blocks[key]
+
+            if (material != AIR) {
+                drawVoxel(x, y, z, material)
+            }
+        }
+
+        scene.setBackgroundImage(framebuffer)
+    }
+
+    // ==========================================
+    // CAMERA BLOCKS
+    // ==========================================
 
     //% block="set camera position x $x y $y z $z"
     //% blockId=arcade3d_camera_position
     //% group="Camera"
-    //% weight=100
     export function setCameraPosition(
         x: number,
         y: number,
@@ -178,70 +602,71 @@ namespace Arcade3D {
     //% block="set camera rotation yaw $yaw pitch $pitch"
     //% blockId=arcade3d_camera_rotation
     //% group="Camera"
-    //% weight=90
     export function setCameraRotation(
         yaw: number,
         pitch: number
     ) {
         cameraYaw = yaw
-        cameraPitch = Math.max(-1.4, Math.min(1.4, pitch))
+        cameraPitch = Math.max(
+            -1.4,
+            Math.min(1.4, pitch)
+        )
     }
 
-    //% block="move camera forward $forward strafe $strafe vertical $vertical"
+    //% block="move camera forward $forward sideways $sideways vertical $vertical"
     //% blockId=arcade3d_camera_move
     //% group="Camera"
-    //% weight=80
     export function moveCamera(
         forward: number,
-        strafe: number,
+        sideways: number,
         vertical: number
     ) {
-        let s = Math.sin(cameraYaw)
-        let c = Math.cos(cameraYaw)
 
-        cameraX += s * forward + c * strafe
-        cameraZ += c * forward - s * strafe
+        cameraX += Math.sin(cameraYaw) * forward +
+            Math.cos(cameraYaw) * sideways
+
+        cameraZ += Math.cos(cameraYaw) * forward -
+            Math.sin(cameraYaw) * sideways
+
         cameraY += vertical
     }
 
-    //% block="set camera field of view $value"
-    //% blockId=arcade3d_camera_fov
+    //% block="set field of view to $value"
+    //% blockId=arcade3d_fov
     //% group="Camera"
-    //% weight=70
     export function setFieldOfView(value: number) {
-        fov = Math.max(0.3, Math.min(2.5, value))
+        fieldOfView = Math.max(
+            0.3,
+            Math.min(2, value)
+        )
     }
 
     // ==========================================
-    // LIGHTING
+    // LIGHTING BLOCKS
     // ==========================================
 
-    let ambient = 0.35
-
-    let sunX = -0.5
-    let sunY = 0.8
-    let sunZ = -0.4
-
-    let shadows = true
-
-    //% block="set ambient light $value"
+    //% block="set ambient light to $value"
     //% blockId=arcade3d_ambient
     //% group="Lighting"
-    //% weight=100
     export function setAmbientLight(value: number) {
-        ambient = Math.max(0, Math.min(1, value))
+        ambientLight = Math.max(
+            0,
+            Math.min(1, value)
+        )
     }
 
-    //% block="set sunlight direction x $x y $y z $z"
+    //% block="set sun direction x $x y $y z $z"
     //% blockId=arcade3d_sun
     //% group="Lighting"
-    //% weight=90
     export function setSunDirection(
         x: number,
         y: number,
         z: number
     ) {
-        let length = Math.sqrt(x * x + y * y + z * z)
+
+        let length = Math.sqrt(
+            x * x + y * y + z * z
+        )
 
         if (length > 0) {
             sunX = x / length
@@ -250,294 +675,23 @@ namespace Arcade3D {
         }
     }
 
-    //% block="enable voxel shadows $enabled"
-    //% blockId=arcade3d_shadows
-    //% group="Lighting"
-    //% weight=80
-    export function setShadows(enabled: boolean) {
-        shadows = enabled
-    }
-
     // ==========================================
-    // MATERIAL SYSTEM
+    // ENGINE CONTROL
     // ==========================================
-
-    function getMaterialColor(id: number, light: number): number {
-        let shade = 0
-
-        if (light > 0.72) {
-            shade = 0
-        } else if (light > 0.42) {
-            shade = 1
-        } else {
-            shade = 2
-        }
-
-        if (id == GRASS) {
-            return [7, 6, 5][shade]
-        }
-
-        if (id == DIRT) {
-            return [13, 14, 15][shade]
-        }
-
-        if (id == STONE) {
-            return [1, 9, 10][shade]
-        }
-
-        if (id == SAND) {
-            return [5, 4, 13][shade]
-        }
-
-        if (id == WOOD) {
-            return [13, 14, 15][shade]
-        }
-
-        if (id == LEAVES) {
-            return [7, 6, 12][shade]
-        }
-
-        if (id == WATER) {
-            return [9, 8, 10][shade]
-        }
-
-        if (id == BRICK) {
-            return [2, 4, 13][shade]
-        }
-
-        if (id == GLASS) {
-            return [9, 8, 10][shade]
-        }
-
-        return 1
-    }
-
-    // ==========================================
-    // SHADOW CHECK
-    // ==========================================
-
-    function isInShadow(
-        x: number,
-        y: number,
-        z: number
-    ): boolean {
-        if (!shadows) {
-            return false
-        }
-
-        for (let i = 1; i <= 5; i++) {
-            let sx = Math.floor(x + sunX * i)
-            let sy = Math.floor(y + sunY * i)
-            let sz = Math.floor(z + sunZ * i)
-
-            if (readBlock(sx, sy, sz) != AIR) {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    // ==========================================
-    // 3D DDA RAYCASTER
-    // ==========================================
-
-    function raycast(
-        ox: number,
-        oy: number,
-        oz: number,
-        dx: number,
-        dy: number,
-        dz: number
-    ): number {
-
-        let vx = Math.floor(ox)
-        let vy = Math.floor(oy)
-        let vz = Math.floor(oz)
-
-        let stepX = dx >= 0 ? 1 : -1
-        let stepY = dy >= 0 ? 1 : -1
-        let stepZ = dz >= 0 ? 1 : -1
-
-        let deltaX = dx == 0 ? 100000 : Math.abs(1 / dx)
-        let deltaY = dy == 0 ? 100000 : Math.abs(1 / dy)
-        let deltaZ = dz == 0 ? 100000 : Math.abs(1 / dz)
-
-        let maxX = dx > 0 ? (vx + 1 - ox) / dx :
-            dx < 0 ? (ox - vx) / -dx : 100000
-
-        let maxY = dy > 0 ? (vy + 1 - oy) / dy :
-            dy < 0 ? (oy - vy) / -dy : 100000
-
-        let maxZ = dz > 0 ? (vz + 1 - oz) / dz :
-            dz < 0 ? (oz - vz) / -dz : 100000
-
-        let nx = 0
-        let ny = 0
-        let nz = 0
-
-        let distance = 0
-
-        for (let i = 0; i < MAX_STEPS; i++) {
-
-            let id = readBlock(vx, vy, vz)
-
-            if (id != AIR) {
-                let hx = ox + dx * distance
-                let hy = oy + dy * distance
-                let hz = oz + dz * distance
-
-                let light = ambient
-
-                let direct = nx * sunX + ny * sunY + nz * sunZ
-
-                light += Math.max(0, direct) * (1 - ambient)
-
-                if (isInShadow(
-                    hx + nx * 0.05,
-                    hy + ny * 0.05,
-                    hz + nz * 0.05
-                )) {
-                    light *= 0.55
-                }
-
-                if (distance > 25) {
-                    light *= Math.max(0.25, 1 - (distance - 25) / 45)
-                }
-
-                return getMaterialColor(id, light)
-            }
-
-            if (maxX < maxY && maxX < maxZ) {
-                distance = maxX
-                maxX += deltaX
-                vx += stepX
-
-                nx = -stepX
-                ny = 0
-                nz = 0
-
-            } else if (maxY < maxZ) {
-                distance = maxY
-                maxY += deltaY
-                vy += stepY
-
-                nx = 0
-                ny = -stepY
-                nz = 0
-
-            } else {
-                distance = maxZ
-                maxZ += deltaZ
-                vz += stepZ
-
-                nx = 0
-                ny = 0
-                nz = -stepZ
-            }
-
-            if (distance > MAX_DISTANCE) {
-                break
-            }
-        }
-
-        return 9
-    }
-
-    // ==========================================
-    // RENDERER
-    // ==========================================
-
-    let frame = image.create(SCREEN_WIDTH, SCREEN_HEIGHT)
-    let running = false
-
-    //% block="render 3D world"
-    //% blockId=arcade3d_render
-    //% group="Rendering"
-    //% weight=100
-    export function render() {
-
-        if (!worldReady) {
-            return
-        }
-
-        let sy = Math.sin(cameraYaw)
-        let cy = Math.cos(cameraYaw)
-
-        let sp = Math.sin(cameraPitch)
-        let cp = Math.cos(cameraPitch)
-
-        // Forward
-        let fx = sy * cp
-        let fy = sp
-        let fz = cy * cp
-
-        // Right
-        let rx = cy
-        let rz = -sy
-
-        // Up
-        let ux = -sy * sp
-        let uy = cp
-        let uz = -cy * sp
-
-        for (let py = 0; py < RENDER_HEIGHT; py++) {
-            for (let px = 0; px < RENDER_WIDTH; px++) {
-
-                let sx = (px - RENDER_WIDTH / 2) / RENDER_WIDTH
-                let screenY = (RENDER_HEIGHT / 2 - py) / RENDER_HEIGHT
-
-                let dx = fx + rx * sx * fov + ux * screenY * fov
-                let dy = fy + uy * screenY * fov
-                let dz = fz + rz * sx * fov + uz * screenY * fov
-
-                let length = Math.sqrt(dx * dx + dy * dy + dz * dz)
-
-                dx /= length
-                dy /= length
-                dz /= length
-
-                let color = raycast(
-                    cameraX,
-                    cameraY,
-                    cameraZ,
-                    dx,
-                    dy,
-                    dz
-                )
-
-                // Upscale each ray sample to a 2x2 pixel area.
-                let x = px * 2
-                let y = py * 2
-
-                frame.setPixel(x, y, color)
-                frame.setPixel(x + 1, y, color)
-                frame.setPixel(x, y + 1, color)
-                frame.setPixel(x + 1, y + 1, color)
-            }
-        }
-
-        scene.setBackgroundImage(frame)
-    }
 
     //% block="start 3D engine"
     //% blockId=arcade3d_start
-    //% group="Rendering"
-    //% weight=90
+    //% group="Engine"
     export function start() {
 
-        if (!worldReady) {
-            createWorld()
-        }
-
-        if (running) {
+        if (engineRunning) {
             return
         }
 
-        running = true
+        engineRunning = true
 
-        game.onUpdateInterval(200, function () {
-            if (running) {
+        game.onUpdateInterval(100, function () {
+            if (engineRunning) {
                 render()
             }
         })
@@ -545,9 +699,54 @@ namespace Arcade3D {
 
     //% block="stop 3D engine"
     //% blockId=arcade3d_stop
-    //% group="Rendering"
-    //% weight=80
+    //% group="Engine"
     export function stop() {
-        running = false
+        engineRunning = false
+    }
+
+    //% block="is 3D engine running"
+    //% blockId=arcade3d_is_running
+    //% group="Engine"
+    export function isRunning(): boolean {
+        return engineRunning
+    }
+
+    // ==========================================
+    // INFORMATION
+    // ==========================================
+
+    //% block="get voxel count"
+    //% blockId=arcade3d_voxel_count
+    //% group="Information"
+    export function getVoxelCount(): number {
+
+        let count = 0
+
+        for (let key in blocks) {
+            count++
+        }
+
+        return count
+    }
+
+    //% block="get camera X"
+    //% blockId=arcade3d_camera_x
+    //% group="Information"
+    export function getCameraX(): number {
+        return cameraX
+    }
+
+    //% block="get camera Y"
+    //% blockId=arcade3d_camera_y
+    //% group="Information"
+    export function getCameraY(): number {
+        return cameraY
+    }
+
+    //% block="get camera Z"
+    //% blockId=arcade3d_camera_z
+    //% group="Information"
+    export function getCameraZ(): number {
+        return cameraZ
     }
 }
