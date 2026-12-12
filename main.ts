@@ -1,7 +1,17 @@
 
 /**
- * 3DArcade v0.6
- * XYZ voxel engine with software triangle rasterization.
+ * 3DArcade v0.7
+ * MakeCode Arcade software 3D renderer
+ *
+ * Features:
+ * - XYZ voxel world
+ * - Triangle rasterizer
+ * - Perspective projection
+ * - Depth buffer
+ * - Camera movement and rotation
+ * - Material colors
+ * - Basic directional face shading
+ * - 2D / 3D rendering switch
  */
 
 //% color="#3978B9"
@@ -11,19 +21,32 @@
 namespace Arcade3D {
 
     // ==========================================
+    // RENDERING MODE
+    // ==========================================
+
+    export enum RenderMode {
+        //% block="2D"
+        TwoD,
+        //% block="3D"
+        ThreeD
+    }
+
+    let currentMode = RenderMode.TwoD
+
+    // ==========================================
     // MATERIALS
     // ==========================================
 
     export const AIR = 0
-    export const GRASS = 2
-    export const DIRT = 4
-    export const STONE = 5
-    export const SAND = 6
-    export const WOOD = 7
-    export const LEAVES = 3
-    export const WATER = 9
+    export const GRASS = 1
+    export const DIRT = 2
+    export const STONE = 3
+    export const SAND = 4
+    export const WOOD = 5
+    export const LEAVES = 6
+    export const WATER = 7
     export const BRICK = 8
-    export const GLASS = 10
+    export const GLASS = 9
 
     // ==========================================
     // ENGINE SETTINGS
@@ -35,6 +58,7 @@ namespace Arcade3D {
     const NEAR_PLANE = 0.2
 
     let blocks: any = {}
+    let materialColors: any = {}
 
     let framebuffer = image.create(
         SCREEN_W,
@@ -44,6 +68,7 @@ namespace Arcade3D {
     let depthBuffer: number[] = []
 
     let engineRunning = false
+    let updateStarted = false
 
     // ==========================================
     // CAMERA
@@ -68,8 +93,10 @@ namespace Arcade3D {
     let sunY = 0.8
     let sunZ = -0.4
 
+    let shadowsEnabled = true
+
     // ==========================================
-    // VOXEL STORAGE
+    // WORLD STORAGE
     // ==========================================
 
     function voxelKey(
@@ -127,7 +154,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_clear_world
     //% group="World"
     export function clearWorld() {
-        createWorld()
+        blocks = {}
     }
 
     //% block="set block at x $x y $y z $z to $id"
@@ -189,6 +216,45 @@ namespace Arcade3D {
     }
 
     // ==========================================
+    // MATERIAL COLORS
+    // ==========================================
+
+    function initializeMaterials() {
+        materialColors[GRASS] = 7
+        materialColors[DIRT] = 4
+        materialColors[STONE] = 13
+        materialColors[SAND] = 5
+        materialColors[WOOD] = 9
+        materialColors[LEAVES] = 10
+        materialColors[WATER] = 12
+        materialColors[BRICK] = 2
+        materialColors[GLASS] = 1
+    }
+
+    //% block="set material $id color to $color"
+    //% blockId=arcade3d_material_color
+    //% group="Materials"
+    export function setMaterialColor(
+        id: number,
+        color: number
+    ) {
+        materialColors[id] = Math.max(
+            1,
+            Math.min(15, color)
+        )
+    }
+
+    function getMaterialColor(id: number): number {
+        let color = materialColors[id]
+
+        if (color == undefined) {
+            return 13
+        }
+
+        return color
+    }
+
+    // ==========================================
     // CAMERA TRANSFORMATION
     // ==========================================
 
@@ -227,7 +293,6 @@ namespace Arcade3D {
     // ==========================================
 
     function projectVertex(v: any): any {
-
         let scale = FOCAL_LENGTH * fieldOfView / v.z
 
         return {
@@ -242,14 +307,10 @@ namespace Arcade3D {
     // ==========================================
 
     function edge(
-        ax: number,
-        ay: number,
-        bx: number,
-        by: number,
-        px: number,
-        py: number
+        ax: number, ay: number,
+        bx: number, by: number,
+        px: number, py: number
     ): number {
-
         return (px - ax) * (by - ay) -
             (py - ay) * (bx - ax)
     }
@@ -259,12 +320,10 @@ namespace Arcade3D {
     // ==========================================
 
     function clearDepth() {
-
         depthBuffer = []
 
         for (let i = 0;
             i < SCREEN_W * SCREEN_H; i++) {
-
             depthBuffer.push(999999)
         }
     }
@@ -279,10 +338,6 @@ namespace Arcade3D {
         c: any,
         color: number
     ) {
-
-        // Reject triangles behind the camera.
-        // Near-plane clipping is not implemented yet.
-
         if (
             a.z <= NEAR_PLANE ||
             b.z <= NEAR_PLANE ||
@@ -322,7 +377,6 @@ namespace Arcade3D {
         }
 
         for (let y = minY; y <= maxY; y++) {
-
             for (let x = minX; x <= maxX; x++) {
 
                 let px = x + 0.5
@@ -347,8 +401,6 @@ namespace Arcade3D {
                     w2 >= 0 &&
                     w3 >= 0
                 ) {
-
-                    // Perspective-correct depth interpolation.
                     let inverseDepth =
                         w1 / p1.z +
                         w2 / p2.z +
@@ -359,18 +411,11 @@ namespace Arcade3D {
                     }
 
                     let depth = 1 / inverseDepth
-
                     let index = y * SCREEN_W + x
 
                     if (depth < depthBuffer[index]) {
-
                         depthBuffer[index] = depth
-
-                        framebuffer.setPixel(
-                            x,
-                            y,
-                            color
-                        )
+                        framebuffer.setPixel(x, y, color)
                     }
                 }
             }
@@ -388,23 +433,20 @@ namespace Arcade3D {
         x4: number, y4: number, z4: number,
         color: number
     ) {
-
         let a = transformPoint(x1, y1, z1)
         let b = transformPoint(x2, y2, z2)
         let c = transformPoint(x3, y3, z3)
         let d = transformPoint(x4, y4, z4)
-
-        // Every quad becomes two triangles.
 
         drawTriangle(a, b, c, color)
         drawTriangle(a, c, d, color)
     }
 
     // ==========================================
-    // BASIC FACE LIGHTING
+    // FACE SHADING
     // ==========================================
 
-    function faceColor(
+    function shadeColor(
         material: number,
         face: number
     ): number {
@@ -419,22 +461,30 @@ namespace Arcade3D {
             brightness += 0.1
         }
 
-        if (brightness > 1) {
-            brightness = 1
+        brightness = Math.max(
+            0.2,
+            Math.min(1, brightness)
+        )
+
+        let base = getMaterialColor(material)
+
+        if (brightness >= 0.8) {
+            return base
         }
 
-        if (brightness < 0.2) {
-            brightness = 0.2
+        if (brightness >= 0.55) {
+            return Math.max(1, base - 1)
         }
 
-        // Approximate palette shading.
-        let result = Math.round(material * brightness)
+        if (brightness >= 0.35) {
+            return Math.max(1, base - 2)
+        }
 
-        return Math.max(1, Math.min(15, result))
+        return Math.max(1, base - 3)
     }
 
     // ==========================================
-    // VOXEL FACE RENDERING
+    // VOXEL FACE DRAWING
     // ==========================================
 
     function drawVoxelFace(
@@ -444,12 +494,9 @@ namespace Arcade3D {
         face: number,
         material: number
     ) {
+        let color = shadeColor(material, face)
 
-        let color = faceColor(material, face)
-
-        // Positive X face
         if (face == 0) {
-
             drawQuad(
                 x + 1, y, z,
                 x + 1, y + 1, z,
@@ -457,10 +504,7 @@ namespace Arcade3D {
                 x + 1, y, z + 1,
                 color
             )
-
-        // Negative X face
         } else if (face == 1) {
-
             drawQuad(
                 x, y, z + 1,
                 x, y + 1, z + 1,
@@ -468,10 +512,7 @@ namespace Arcade3D {
                 x, y, z,
                 color
             )
-
-        // Positive Y face
         } else if (face == 2) {
-
             drawQuad(
                 x, y + 1, z,
                 x, y + 1, z + 1,
@@ -479,10 +520,7 @@ namespace Arcade3D {
                 x + 1, y + 1, z,
                 color
             )
-
-        // Negative Y face
         } else if (face == 3) {
-
             drawQuad(
                 x, y, z + 1,
                 x, y, z,
@@ -490,10 +528,7 @@ namespace Arcade3D {
                 x + 1, y, z + 1,
                 color
             )
-
-        // Positive Z face
         } else if (face == 4) {
-
             drawQuad(
                 x + 1, y, z + 1,
                 x + 1, y + 1, z + 1,
@@ -501,10 +536,7 @@ namespace Arcade3D {
                 x, y, z + 1,
                 color
             )
-
-        // Negative Z face
         } else {
-
             drawQuad(
                 x, y, z,
                 x, y + 1, z,
@@ -516,7 +548,7 @@ namespace Arcade3D {
     }
 
     // ==========================================
-    // EXPOSED FACE CHECKING
+    // VOXEL VISIBILITY
     // ==========================================
 
     function drawVoxel(
@@ -525,7 +557,6 @@ namespace Arcade3D {
         z: number,
         material: number
     ) {
-
         if (readBlock(x + 1, y, z) == AIR) {
             drawVoxelFace(x, y, z, 0, material)
         }
@@ -552,20 +583,54 @@ namespace Arcade3D {
     }
 
     // ==========================================
+    // RENDERING MODE SWITCH
+    // ==========================================
+
+    //% block="change rendering to $mode"
+    //% blockId=arcade3d_change_rendering
+    //% group="Rendering"
+    //% weight=120
+    export function changeRendering(mode: RenderMode) {
+        currentMode = mode
+
+        if (mode == RenderMode.TwoD) {
+            engineRunning = false
+
+            // Replace the 3D framebuffer with a blank background.
+            scene.setBackgroundImage(image.create(
+                SCREEN_W,
+                SCREEN_H
+            ))
+        } else {
+            engineRunning = true
+            render()
+        }
+    }
+
+    //% block="get rendering mode"
+    //% blockId=arcade3d_get_rendering_mode
+    //% group="Rendering"
+    export function getRenderingMode(): RenderMode {
+        return currentMode
+    }
+
+    // ==========================================
     // MAIN RENDERER
     // ==========================================
 
     //% block="render 3D world"
     //% blockId=arcade3d_render
     //% group="Rendering"
-    //% weight=100
     export function render() {
+        if (!engineRunning ||
+            currentMode != RenderMode.ThreeD) {
+            return
+        }
 
         framebuffer.fill(0)
         clearDepth()
 
         for (let key in blocks) {
-
             let parts = key.split(",")
 
             let x = parseInt(parts[0])
@@ -583,7 +648,7 @@ namespace Arcade3D {
     }
 
     // ==========================================
-    // CAMERA BLOCKS
+    // CAMERA
     // ==========================================
 
     //% block="set camera position x $x y $y z $z"
@@ -621,7 +686,6 @@ namespace Arcade3D {
         sideways: number,
         vertical: number
     ) {
-
         cameraX += Math.sin(cameraYaw) * forward +
             Math.cos(cameraYaw) * sideways
 
@@ -642,7 +706,7 @@ namespace Arcade3D {
     }
 
     // ==========================================
-    // LIGHTING BLOCKS
+    // LIGHTING
     // ==========================================
 
     //% block="set ambient light to $value"
@@ -663,7 +727,6 @@ namespace Arcade3D {
         y: number,
         z: number
     ) {
-
         let length = Math.sqrt(
             x * x + y * y + z * z
         )
@@ -675,6 +738,13 @@ namespace Arcade3D {
         }
     }
 
+    //% block="enable voxel shadows $enabled"
+    //% blockId=arcade3d_shadows
+    //% group="Lighting"
+    export function setShadows(enabled: boolean) {
+        shadowsEnabled = enabled
+    }
+
     // ==========================================
     // ENGINE CONTROL
     // ==========================================
@@ -683,18 +753,21 @@ namespace Arcade3D {
     //% blockId=arcade3d_start
     //% group="Engine"
     export function start() {
-
-        if (engineRunning) {
-            return
-        }
-
+        currentMode = RenderMode.ThreeD
         engineRunning = true
 
-        game.onUpdateInterval(100, function () {
-            if (engineRunning) {
-                render()
-            }
-        })
+        if (!updateStarted) {
+            updateStarted = true
+
+            game.onUpdateInterval(100, function () {
+                if (engineRunning &&
+                    currentMode == RenderMode.ThreeD) {
+                    render()
+                }
+            })
+        }
+
+        render()
     }
 
     //% block="stop 3D engine"
@@ -719,7 +792,6 @@ namespace Arcade3D {
     //% blockId=arcade3d_voxel_count
     //% group="Information"
     export function getVoxelCount(): number {
-
         let count = 0
 
         for (let key in blocks) {
@@ -749,4 +821,10 @@ namespace Arcade3D {
     export function getCameraZ(): number {
         return cameraZ
     }
+
+    // ==========================================
+    // INITIALIZE DEFAULT MATERIALS
+    // ==========================================
+
+    initializeMaterials()
 }
