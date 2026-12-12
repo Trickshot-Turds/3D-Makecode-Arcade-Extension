@@ -1,0 +1,13 @@
+
+{
+    "name": "3darcade",
+    "version": "0.3.0",
+    "description": "A reusable XYZ voxel engine for MakeCode Arcade",
+    "dependencies": {
+        "device": "*"
+    },
+    "files": [
+        "main.ts"
+    ],
+    "public": true
+}
