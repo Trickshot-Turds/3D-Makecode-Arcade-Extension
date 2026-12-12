@@ -1,76 +1,24 @@
 
+//% color="#397CC5" icon="\uf1b2" weight=100
 namespace Arcade3D {
+
     // ==========================================
-    // 3DArcade - Voxel Engine v0.3
+    // 3DARCADE VOXEL ENGINE
+    // Version 0.3.1
     // ==========================================
+
+    const SCREEN_WIDTH = 160
+    const SCREEN_HEIGHT = 120
+
+    const RENDER_WIDTH = 80
+    const RENDER_HEIGHT = 60
 
     const CHUNK_SIZE = 16
-    const SCREEN_W = 160
-    const SCREEN_H = 120
-    const MAX_RAY_STEPS = 80
-    const MAX_RENDER_DISTANCE = 80
-
-    export class VoxelWorld {
-        // Blocks are stored in chunk-aware coordinates.
-        private blocks: any = {}
-
-        constructor() {
-        }
-
-        private getKey(x: number, y: number, z: number): string {
-            let cx = Math.floor(x / CHUNK_SIZE)
-            let cy = Math.floor(y / CHUNK_SIZE)
-            let cz = Math.floor(z / CHUNK_SIZE)
-
-            let lx = x - cx * CHUNK_SIZE
-            let ly = y - cy * CHUNK_SIZE
-            let lz = z - cz * CHUNK_SIZE
-
-            return cx + "," + cy + "," + cz + ":" +
-                lx + "," + ly + "," + lz
-        }
-
-        setBlock(x: number, y: number, z: number, id: number) {
-            let key = this.getKey(x, y, z)
-
-            if (id <= 0) {
-                delete this.blocks[key]
-            } else {
-                this.blocks[key] = id
-            }
-        }
-
-        getBlock(x: number, y: number, z: number): number {
-            let value = this.blocks[this.getKey(x, y, z)]
-
-            if (value == undefined) {
-                return 0
-            }
-
-            return value
-        }
-
-        fillBox(
-            x1: number, y1: number, z1: number,
-            x2: number, y2: number, z2: number,
-            id: number
-        ) {
-            for (let x = Math.min(x1, x2); x <= Math.max(x1, x2); x++) {
-                for (let y = Math.min(y1, y2); y <= Math.max(y1, y2); y++) {
-                    for (let z = Math.min(z1, z2); z <= Math.max(z1, z2); z++) {
-                        this.setBlock(x, y, z, id)
-                    }
-                }
-            }
-        }
-
-        clear() {
-            this.blocks = {}
-        }
-    }
+    const MAX_STEPS = 48
+    const MAX_DISTANCE = 45
 
     // ==========================================
-    // BLOCK MATERIALS
+    // BLOCK TYPES
     // ==========================================
 
     export const AIR = 0
@@ -81,160 +29,308 @@ namespace Arcade3D {
     export const WOOD = 5
     export const LEAVES = 6
     export const WATER = 7
+    export const BRICK = 8
+    export const GLASS = 9
 
     // ==========================================
-    // WORLD AND CAMERA
+    // WORLD STORAGE
     // ==========================================
 
-    let activeWorld: VoxelWorld
+    let blocks: any = {}
+    let worldReady = false
+
+    function getKey(x: number, y: number, z: number): string {
+        let cx = Math.floor(x / CHUNK_SIZE)
+        let cy = Math.floor(y / CHUNK_SIZE)
+        let cz = Math.floor(z / CHUNK_SIZE)
+
+        let lx = x - cx * CHUNK_SIZE
+        let ly = y - cy * CHUNK_SIZE
+        let lz = z - cz * CHUNK_SIZE
+
+        return cx + "," + cy + "," + cz + ":" +
+            lx + "," + ly + "," + lz
+    }
+
+    function readBlock(x: number, y: number, z: number): number {
+        let value = blocks[getKey(x, y, z)]
+
+        if (value == undefined) {
+            return AIR
+        }
+
+        return value
+    }
+
+    function writeBlock(x: number, y: number, z: number, id: number) {
+        let key = getKey(x, y, z)
+
+        if (id <= AIR) {
+            delete blocks[key]
+        } else {
+            blocks[key] = id
+        }
+    }
+
+    //% block="create 3D world"
+    //% blockId=arcade3d_create_world
+    //% group="World"
+    //% weight=100
+    export function createWorld() {
+        blocks = {}
+        worldReady = true
+    }
+
+    //% block="clear 3D world"
+    //% blockId=arcade3d_clear_world
+    //% group="World"
+    //% weight=90
+    export function clearWorld() {
+        blocks = {}
+        worldReady = true
+    }
+
+    //% block="set block at x $x y $y z $z to block $id"
+    //% blockId=arcade3d_set_block
+    //% group="World"
+    //% weight=80
+    export function setBlock(
+        x: number,
+        y: number,
+        z: number,
+        id: number
+    ) {
+        if (!worldReady) {
+            createWorld()
+        }
+
+        writeBlock(x, y, z, id)
+    }
+
+    //% block="get block at x $x y $y z $z"
+    //% blockId=arcade3d_get_block
+    //% group="World"
+    //% weight=70
+    export function getBlock(
+        x: number,
+        y: number,
+        z: number
+    ): number {
+        return readBlock(x, y, z)
+    }
+
+    //% block="fill box from x $x1 y $y1 z $z1 to x $x2 y $y2 z $z2 with block $id"
+    //% blockId=arcade3d_fill_box
+    //% group="World"
+    //% weight=60
+    export function fillBox(
+        x1: number,
+        y1: number,
+        z1: number,
+        x2: number,
+        y2: number,
+        z2: number,
+        id: number
+    ) {
+        let minX = Math.min(x1, x2)
+        let maxX = Math.max(x1, x2)
+        let minY = Math.min(y1, y2)
+        let maxY = Math.max(y1, y2)
+        let minZ = Math.min(z1, z2)
+        let maxZ = Math.max(z1, z2)
+
+        for (let x = minX; x <= maxX; x++) {
+            for (let y = minY; y <= maxY; y++) {
+                for (let z = minZ; z <= maxZ; z++) {
+                    writeBlock(x, y, z, id)
+                }
+            }
+        }
+    }
+
+    // ==========================================
+    // CAMERA
+    // ==========================================
 
     let cameraX = 8
-    let cameraY = 8
+    let cameraY = 5
     let cameraZ = -10
 
     let cameraYaw = 0
     let cameraPitch = 0
 
-    let fieldOfView = 1.15
+    let fov = 1.0
 
-    let sunlightX = -0.5
-    let sunlightY = 0.8
-    let sunlightZ = -0.4
-
-    let ambientLight = 0.35
-    let shadowsEnabled = true
-    let rendering = false
-
-    let frame = image.create(SCREEN_W, SCREEN_H)
-
-    export function createWorld(): VoxelWorld {
-        return new VoxelWorld()
-    }
-
-    export function setWorld(world: VoxelWorld) {
-        activeWorld = world
-    }
-
-    export function setCameraPosition(x: number, y: number, z: number) {
+    //% block="set camera position x $x y $y z $z"
+    //% blockId=arcade3d_camera_position
+    //% group="Camera"
+    //% weight=100
+    export function setCameraPosition(
+        x: number,
+        y: number,
+        z: number
+    ) {
         cameraX = x
         cameraY = y
         cameraZ = z
     }
 
-    export function setCameraRotation(yaw: number, pitch: number) {
+    //% block="set camera rotation yaw $yaw pitch $pitch"
+    //% blockId=arcade3d_camera_rotation
+    //% group="Camera"
+    //% weight=90
+    export function setCameraRotation(
+        yaw: number,
+        pitch: number
+    ) {
         cameraYaw = yaw
-        cameraPitch = pitch
-
-        if (cameraPitch > 1.45) {
-            cameraPitch = 1.45
-        }
-
-        if (cameraPitch < -1.45) {
-            cameraPitch = -1.45
-        }
+        cameraPitch = Math.max(-1.4, Math.min(1.4, pitch))
     }
 
-    export function setFieldOfView(value: number) {
-        fieldOfView = Math.max(0.3, Math.min(2.5, value))
-    }
+    //% block="move camera forward $forward strafe $strafe vertical $vertical"
+    //% blockId=arcade3d_camera_move
+    //% group="Camera"
+    //% weight=80
+    export function moveCamera(
+        forward: number,
+        strafe: number,
+        vertical: number
+    ) {
+        let s = Math.sin(cameraYaw)
+        let c = Math.cos(cameraYaw)
 
-    export function setAmbientLight(value: number) {
-        ambientLight = Math.max(0, Math.min(1, value))
-    }
-
-    export function setShadows(enabled: boolean) {
-        shadowsEnabled = enabled
-    }
-
-    export function setSunDirection(x: number, y: number, z: number) {
-        let length = Math.sqrt(x * x + y * y + z * z)
-
-        if (length <= 0) {
-            return
-        }
-
-        sunlightX = x / length
-        sunlightY = y / length
-        sunlightZ = z / length
-    }
-
-    export function moveCamera(forward: number, strafe: number, vertical: number) {
-        let sinYaw = Math.sin(cameraYaw)
-        let cosYaw = Math.cos(cameraYaw)
-
-        cameraX += sinYaw * forward + cosYaw * strafe
-        cameraZ += cosYaw * forward - sinYaw * strafe
+        cameraX += s * forward + c * strafe
+        cameraZ += c * forward - s * strafe
         cameraY += vertical
     }
 
+    //% block="set camera field of view $value"
+    //% blockId=arcade3d_camera_fov
+    //% group="Camera"
+    //% weight=70
+    export function setFieldOfView(value: number) {
+        fov = Math.max(0.3, Math.min(2.5, value))
+    }
+
     // ==========================================
-    // MATERIAL COLOURS
+    // LIGHTING
     // ==========================================
 
-    function materialColor(id: number, brightness: number): number {
-        let level = 0
+    let ambient = 0.35
 
-        if (brightness > 0.72) {
-            level = 0
-        } else if (brightness > 0.42) {
-            level = 1
+    let sunX = -0.5
+    let sunY = 0.8
+    let sunZ = -0.4
+
+    let shadows = true
+
+    //% block="set ambient light $value"
+    //% blockId=arcade3d_ambient
+    //% group="Lighting"
+    //% weight=100
+    export function setAmbientLight(value: number) {
+        ambient = Math.max(0, Math.min(1, value))
+    }
+
+    //% block="set sunlight direction x $x y $y z $z"
+    //% blockId=arcade3d_sun
+    //% group="Lighting"
+    //% weight=90
+    export function setSunDirection(
+        x: number,
+        y: number,
+        z: number
+    ) {
+        let length = Math.sqrt(x * x + y * y + z * z)
+
+        if (length > 0) {
+            sunX = x / length
+            sunY = y / length
+            sunZ = z / length
+        }
+    }
+
+    //% block="enable voxel shadows $enabled"
+    //% blockId=arcade3d_shadows
+    //% group="Lighting"
+    //% weight=80
+    export function setShadows(enabled: boolean) {
+        shadows = enabled
+    }
+
+    // ==========================================
+    // MATERIAL SYSTEM
+    // ==========================================
+
+    function getMaterialColor(id: number, light: number): number {
+        let shade = 0
+
+        if (light > 0.72) {
+            shade = 0
+        } else if (light > 0.42) {
+            shade = 1
         } else {
-            level = 2
+            shade = 2
         }
 
         if (id == GRASS) {
-            let colors = [7, 6, 5]
-            return colors[level]
+            return [7, 6, 5][shade]
         }
 
         if (id == DIRT) {
-            let colors = [13, 14, 15]
-            return colors[level]
+            return [13, 14, 15][shade]
         }
 
         if (id == STONE) {
-            let colors = [1, 9, 10]
-            return colors[level]
+            return [1, 9, 10][shade]
         }
 
         if (id == SAND) {
-            let colors = [5, 4, 13]
-            return colors[level]
+            return [5, 4, 13][shade]
         }
 
         if (id == WOOD) {
-            let colors = [13, 14, 15]
-            return colors[level]
+            return [13, 14, 15][shade]
         }
 
         if (id == LEAVES) {
-            let colors = [7, 6, 12]
-            return colors[level]
+            return [7, 6, 12][shade]
         }
 
         if (id == WATER) {
-            let colors = [9, 8, 10]
-            return colors[level]
+            return [9, 8, 10][shade]
+        }
+
+        if (id == BRICK) {
+            return [2, 4, 13][shade]
+        }
+
+        if (id == GLASS) {
+            return [9, 8, 10][shade]
         }
 
         return 1
     }
 
     // ==========================================
-    // BASIC VOXEL SHADOW TEST
+    // SHADOW CHECK
     // ==========================================
 
-    function isInShadow(x: number, y: number, z: number): boolean {
-        if (!shadowsEnabled || !activeWorld) {
+    function isInShadow(
+        x: number,
+        y: number,
+        z: number
+    ): boolean {
+        if (!shadows) {
             return false
         }
 
-        for (let i = 1; i <= 7; i++) {
-            let sx = Math.floor(x + sunlightX * i)
-            let sy = Math.floor(y + sunlightY * i)
-            let sz = Math.floor(z + sunlightZ * i)
+        for (let i = 1; i <= 5; i++) {
+            let sx = Math.floor(x + sunX * i)
+            let sy = Math.floor(y + sunY * i)
+            let sz = Math.floor(z + sunZ * i)
 
-            if (activeWorld.getBlock(sx, sy, sz) != AIR) {
+            if (readBlock(sx, sy, sz) != AIR) {
                 return true
             }
         }
@@ -243,10 +339,10 @@ namespace Arcade3D {
     }
 
     // ==========================================
-    // TRUE 3D DDA VOXEL RAYCASTER
+    // 3D DDA RAYCASTER
     // ==========================================
 
-    function castRay(
+    function raycast(
         ox: number,
         oy: number,
         oz: number,
@@ -254,6 +350,7 @@ namespace Arcade3D {
         dy: number,
         dz: number
     ): number {
+
         let vx = Math.floor(ox)
         let vy = Math.floor(oy)
         let vz = Math.floor(oz)
@@ -262,85 +359,84 @@ namespace Arcade3D {
         let stepY = dy >= 0 ? 1 : -1
         let stepZ = dz >= 0 ? 1 : -1
 
-        let deltaX = dx == 0 ? 100000000 : Math.abs(1 / dx)
-        let deltaY = dy == 0 ? 100000000 : Math.abs(1 / dy)
-        let deltaZ = dz == 0 ? 100000000 : Math.abs(1 / dz)
+        let deltaX = dx == 0 ? 100000 : Math.abs(1 / dx)
+        let deltaY = dy == 0 ? 100000 : Math.abs(1 / dy)
+        let deltaZ = dz == 0 ? 100000 : Math.abs(1 / dz)
 
         let maxX = dx > 0 ? (vx + 1 - ox) / dx :
-            dx < 0 ? (ox - vx) / -dx : 100000000
+            dx < 0 ? (ox - vx) / -dx : 100000
 
         let maxY = dy > 0 ? (vy + 1 - oy) / dy :
-            dy < 0 ? (oy - vy) / -dy : 100000000
+            dy < 0 ? (oy - vy) / -dy : 100000
 
         let maxZ = dz > 0 ? (vz + 1 - oz) / dz :
-            dz < 0 ? (oz - vz) / -dz : 100000000
+            dz < 0 ? (oz - vz) / -dz : 100000
 
-        let normalX = 0
-        let normalY = 0
-        let normalZ = 0
+        let nx = 0
+        let ny = 0
+        let nz = 0
 
         let distance = 0
 
-        for (let i = 0; i < MAX_RAY_STEPS; i++) {
-            let block = activeWorld.getBlock(vx, vy, vz)
+        for (let i = 0; i < MAX_STEPS; i++) {
 
-            if (block != AIR) {
-                if (distance > MAX_RENDER_DISTANCE) {
-                    return 9
-                }
+            let id = readBlock(vx, vy, vz)
 
-                let hitX = ox + dx * distance
-                let hitY = oy + dy * distance
-                let hitZ = oz + dz * distance
+            if (id != AIR) {
+                let hx = ox + dx * distance
+                let hy = oy + dy * distance
+                let hz = oz + dz * distance
 
-                let light = ambientLight
+                let light = ambient
 
-                let sunlight = normalX * sunlightX +
-                    normalY * sunlightY +
-                    normalZ * sunlightZ
+                let direct = nx * sunX + ny * sunY + nz * sunZ
 
-                light += Math.max(0, sunlight) * (1 - ambientLight)
+                light += Math.max(0, direct) * (1 - ambient)
 
                 if (isInShadow(
-                    hitX + normalX * 0.05,
-                    hitY + normalY * 0.05,
-                    hitZ + normalZ * 0.05
+                    hx + nx * 0.05,
+                    hy + ny * 0.05,
+                    hz + nz * 0.05
                 )) {
                     light *= 0.55
                 }
 
-                // Distance fog
-                if (distance > 35) {
-                    light *= Math.max(0.25, 1 - (distance - 35) / 80)
+                if (distance > 25) {
+                    light *= Math.max(0.25, 1 - (distance - 25) / 45)
                 }
 
-                return materialColor(block, light)
+                return getMaterialColor(id, light)
             }
 
             if (maxX < maxY && maxX < maxZ) {
                 distance = maxX
                 maxX += deltaX
                 vx += stepX
-                normalX = -stepX
-                normalY = 0
-                normalZ = 0
+
+                nx = -stepX
+                ny = 0
+                nz = 0
+
             } else if (maxY < maxZ) {
                 distance = maxY
                 maxY += deltaY
                 vy += stepY
-                normalX = 0
-                normalY = -stepY
-                normalZ = 0
+
+                nx = 0
+                ny = -stepY
+                nz = 0
+
             } else {
                 distance = maxZ
                 maxZ += deltaZ
                 vz += stepZ
-                normalX = 0
-                normalY = 0
-                normalZ = -stepZ
+
+                nx = 0
+                ny = 0
+                nz = -stepZ
             }
 
-            if (distance > MAX_RENDER_DISTANCE) {
+            if (distance > MAX_DISTANCE) {
                 break
             }
         }
@@ -349,11 +445,19 @@ namespace Arcade3D {
     }
 
     // ==========================================
-    // 3D CAMERA RENDERER
+    // RENDERER
     // ==========================================
 
+    let frame = image.create(SCREEN_WIDTH, SCREEN_HEIGHT)
+    let running = false
+
+    //% block="render 3D world"
+    //% blockId=arcade3d_render
+    //% group="Rendering"
+    //% weight=100
     export function render() {
-        if (!activeWorld) {
+
+        if (!worldReady) {
             return
         }
 
@@ -363,37 +467,29 @@ namespace Arcade3D {
         let sp = Math.sin(cameraPitch)
         let cp = Math.cos(cameraPitch)
 
-        // Camera forward vector
+        // Forward
         let fx = sy * cp
         let fy = sp
         let fz = cy * cp
 
-        // Camera right vector
+        // Right
         let rx = cy
-        let ry = 0
         let rz = -sy
 
-        // Camera up vector
+        // Up
         let ux = -sy * sp
         let uy = cp
         let uz = -cy * sp
 
-        for (let py = 0; py < SCREEN_H; py++) {
-            for (let px = 0; px < SCREEN_W; px++) {
-                let screenX = (px - SCREEN_W / 2) /
-                    (SCREEN_W / 2)
+        for (let py = 0; py < RENDER_HEIGHT; py++) {
+            for (let px = 0; px < RENDER_WIDTH; px++) {
 
-                let screenY = (SCREEN_H / 2 - py) /
-                    (SCREEN_H / 2)
+                let sx = (px - RENDER_WIDTH / 2) / RENDER_WIDTH
+                let screenY = (RENDER_HEIGHT / 2 - py) / RENDER_HEIGHT
 
-                let dx = fx + rx * screenX * fieldOfView +
-                    ux * screenY * fieldOfView
-
-                let dy = fy + ry * screenX * fieldOfView +
-                    uy * screenY * fieldOfView
-
-                let dz = fz + rz * screenX * fieldOfView +
-                    uz * screenY * fieldOfView
+                let dx = fx + rx * sx * fov + ux * screenY * fov
+                let dy = fy + uy * screenY * fov
+                let dz = fz + rz * sx * fov + uz * screenY * fov
 
                 let length = Math.sqrt(dx * dx + dy * dy + dz * dz)
 
@@ -401,69 +497,57 @@ namespace Arcade3D {
                 dy /= length
                 dz /= length
 
-                let color = castRay(
-                    cameraX, cameraY, cameraZ,
-                    dx, dy, dz
+                let color = raycast(
+                    cameraX,
+                    cameraY,
+                    cameraZ,
+                    dx,
+                    dy,
+                    dz
                 )
 
-                frame.setPixel(px, py, color)
+                // Upscale each ray sample to a 2x2 pixel area.
+                let x = px * 2
+                let y = py * 2
+
+                frame.setPixel(x, y, color)
+                frame.setPixel(x + 1, y, color)
+                frame.setPixel(x, y + 1, color)
+                frame.setPixel(x + 1, y + 1, color)
             }
         }
 
         scene.setBackgroundImage(frame)
     }
 
-    // ==========================================
-    // ENGINE START
-    // ==========================================
+    //% block="start 3D engine"
+    //% blockId=arcade3d_start
+    //% group="Rendering"
+    //% weight=90
+    export function start() {
 
-    export function start(world: VoxelWorld) {
-        activeWorld = world
+        if (!worldReady) {
+            createWorld()
+        }
 
-        if (rendering) {
+        if (running) {
             return
         }
 
-        rendering = true
+        running = true
 
-        game.onUpdateInterval(100, function () {
-            render()
+        game.onUpdateInterval(200, function () {
+            if (running) {
+                render()
+            }
         })
     }
 
+    //% block="stop 3D engine"
+    //% blockId=arcade3d_stop
+    //% group="Rendering"
+    //% weight=80
     export function stop() {
-        rendering = false
-    }
-
-    // ==========================================
-    // WORLD EDITING HELPERS
-    // ==========================================
-
-    export function setBlock(
-        world: VoxelWorld,
-        x: number,
-        y: number,
-        z: number,
-        id: number
-    ) {
-        world.setBlock(x, y, z, id)
-    }
-
-    export function getBlock(
-        world: VoxelWorld,
-        x: number,
-        y: number,
-        z: number
-    ): number {
-        return world.getBlock(x, y, z)
-    }
-
-    export function fillBox(
-        world: VoxelWorld,
-        x1: number, y1: number, z1: number,
-        x2: number, y2: number, z2: number,
-        id: number
-    ) {
-        world.fillBox(x1, y1, z1, x2, y2, z2, id)
+        running = false
     }
 }
