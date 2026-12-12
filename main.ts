@@ -42,7 +42,16 @@ namespace Arcade3D {
         //% block="dots"
         Dots,
         //% block="grain"
-        Grain
+        Grain,
+        Grass,
+        Planks,
+        Brick,
+        Bark,
+        Shingles,
+        Gravel,
+        Leaves,
+        Ripples,
+        Stone
     }
 
     // ==================================================
@@ -90,7 +99,12 @@ namespace Arcade3D {
             for (let i = 0; i < 512; i++) this.cells.push(0)
         }
     }
+    let faceAxis = 0
+    let tiles: Image[] = []
+    let activeTile: Image = null
     interface Point {
+        u: number
+        v: number
         x: number
         y: number
         z: number
@@ -107,10 +121,265 @@ namespace Arcade3D {
     let materialTextures: TextureStyle[] = []
     let materialScales: number[] = []
 
+    // One world unit is one block. Positions are centers, velocities are units/s.
+    class MovingCube {
+        id: number
+        material: number
+        p: number[]
+        v: number[]
+        mass: number
+        constructor(id: number, m: number, x: number, y: number, z: number) {
+            this.id = id
+            this.material = m
+            this.p = [x,y,z]
+            this.v = [0,0,0]
+            this.mass = 1
+        }
+    }
+    let bodies: MovingCube[] = []
+    let nextId = 1
+    let gravityY = -9.81
+    let sourceX = 0
+    let sourceY = 0
+    let sourceZ = 0
+    let mu = 0
+    let capture = 0
+    let absorbed = 0
+    let restitution = 0.45
+    let friction = 0.4
+    let contacts = true
+    let lastTick = 0
+    let remainder = 0
+    let texX = 0
+    let texY = 0
+    let texZ = 0
+
+    function findCube(id: number): MovingCube {
+        for (let b of bodies) if (b.id == id) return b
+        return null
+    }
+
+    //% block="clear moving blocks" group="Physics"
+    export function clearMovingBlocks() {
+        bodies = []
+        absorbed = 0
+        remainder = 0
+        lastTick = game.runtime()
+        changed = true
+    }
+
+    //% block="vertical gravity $g" group="Physics"
+    export function setGravity(g: number) {
+        gravityY = g
+    }
+
+    //% block="gravity source x $x y $y z $z strength $strength capture radius $radius" group="Physics"
+    export function setGravitySource(x: number,y: number,z: number,strength: number,radius: number) {
+        sourceX = x
+        sourceY = y
+        sourceZ = z
+        mu = Math.max(0,strength)
+        capture = Math.max(0,radius)
+    }
+
+    //% block="block collisions $enabled bounce $bounce friction $grip" group="Physics"
+    export function setContacts(enabled: boolean,bounce: number,grip: number) {
+        contacts = enabled
+        restitution = clamp(bounce,0,1)
+        friction = clamp(grip,0,1)
+    }
+
+    function hitsTerrain(b: MovingCube): boolean {
+        if (voxelCount == 0) return false
+        for (let x = Math.floor(b.p[0]-0.49999); x <= Math.floor(b.p[0]+0.49999); x++) {
+            for (let y = Math.floor(b.p[1]-0.49999); y <= Math.floor(b.p[1]+0.49999); y++) {
+                for (let z = Math.floor(b.p[2]-0.49999); z <= Math.floor(b.p[2]+0.49999); z++) {
+                    if (readBlock(x,y,z) != AIR) return true
+                }
+            }
+        }
+        return false
+    }
+
+    //% block="moving block material $material center x $x y $y z $z" group="Physics"
+    export function addMovingBlock(material: number,x: number,y: number,z: number): number {
+        if (material < 1) return 0
+        let b = new MovingCube(nextId,Math.floor(material),x,y,z)
+        if (contacts && hitsTerrain(b)) return 0
+        bodies.push(b)
+        nextId++
+        changed = true
+        return b.id
+    }
+
+    //% block="block $id velocity x $x y $y z $z" group="Physics"
+    export function setBlockVelocity(id: number,x: number,y: number,z: number) {
+        let b = findCube(id)
+        if (b) b.v = [x,y,z]
+    }
+
+    //% block="moving block $id mass $mass" group="Physics"
+    export function setBlockMass(id: number,mass: number) {
+        let b = findCube(id)
+        if (b) b.mass = Math.max(0.001,mass)
+    }
+
+    //% block="block $id impulse x $x y $y z $z" group="Physics"
+    export function applyImpulse(id: number,x: number,y: number,z: number) {
+        let b = findCube(id)
+        if (b) {
+            b.v[0] += x/b.mass
+            b.v[1] += y/b.mass
+            b.v[2] += z/b.mass
+        }
+    }
+
+    //% block="multiply all moving block speeds by $factor" group="Physics"
+    export function scaleVelocities(factor: number) {
+        for (let b of bodies) for (let k = 0; k < 3; k++) b.v[k] *= factor
+    }
+
+    //% block="moving block count" group="Physics"
+    export function movingCount(): number { return bodies.length }
+    //% block="captured block count" group="Physics"
+    export function capturedCount(): number { return absorbed }
+
+    export function blockCoordinate(id: number,axis: number): number {
+        let b = findCube(id)
+        return b ? b.p[clamp(Math.floor(axis),0,2)] : 0
+    }
+
+    export function depthAt(x: number,y: number): number {
+        if (x < 0 || y < 0 || x >= SCREEN_W || y >= SCREEN_H || !depthBuffer.length) return 1e6
+        let d = depthBuffer[Math.floor(y)*SCREEN_W+Math.floor(x)]
+        return d > 0 ? 1/d : 1e6
+    }
+
+    // Kick-drift-kick integration with a small softened core.
+    function kick(b: MovingCube,dt: number) {
+        let dx = sourceX-b.p[0]
+        let dy = sourceY-b.p[1]
+        let dz = sourceZ-b.p[2]
+        let r2 = dx*dx+dy*dy+dz*dz+0.01
+        let f = dt*mu/(r2*Math.sqrt(r2))
+        b.v[0] += dx*f
+        b.v[1] += dy*f+gravityY*dt
+        b.v[2] += dz*f
+    }
+
+    function resolvePair(a: MovingCube,b: MovingCube) {
+        let axis = 0
+        let overlap = 2
+        for (let k = 0; k < 3; k++) {
+            let distance = 1-Math.abs(a.p[k]-b.p[k])
+            if (distance <= 0) return
+            if (distance < overlap) {
+                overlap = distance
+                axis = k
+            }
+        }
+        let sign = b.p[axis] >= a.p[axis] ? 1 : -1
+        let wa = 1/a.mass
+        let wb = 1/b.mass
+        let gap = overlap*sign/(wa+wb)
+        a.p[axis] -= gap*wa
+        b.p[axis] += gap*wb
+        if (hitsTerrain(a)) {
+            a.p[axis] += gap*wa
+            b.p[axis] += gap*wa
+        } else if (hitsTerrain(b)) {
+            b.p[axis] -= gap*wb
+            a.p[axis] -= gap*wb
+        }
+        let speed = (a.v[axis]-b.v[axis])*sign
+        if (speed <= 0) return
+        let force = (1+(speed < 0.4 ? 0 : restitution))*speed*sign/(wa+wb)
+        a.v[axis] -= force*wa
+        b.v[axis] += force*wb
+    }
+
+    function swallowed(b: MovingCube): boolean {
+        if (capture <= 0) return false
+        let x = b.p[0]-sourceX
+        let y = b.p[1]-sourceY
+        let z = b.p[2]-sourceZ
+        return x*x+y*y+z*z <= capture*capture
+    }
+
+    function simulate(dt: number) {
+        for (let i = bodies.length-1; i >= 0; i--) {
+            let b = bodies[i]
+            if (!swallowed(b)) {
+                kick(b,dt/2)
+                for (let k = 0; k < 3; k++) {
+                    let old = b.p[k]
+                    let step = b.v[k]*dt
+                    b.p[k] += step
+                    if (contacts && hitsTerrain(b)) {
+                        b.p[k] = step > 0 ? Math.floor(old+0.50001)+0.5 : Math.ceil(old-0.50001)-0.5
+                        if (hitsTerrain(b)) b.p[k] = old
+                        let loss = friction*Math.abs(b.v[k])*(1+restitution)
+                        for (let t = 0; t < 3; t++) {
+                            if (k != t) b.v[t] -= clamp(b.v[t],-loss,loss)
+                        }
+                        b.v[k] = Math.abs(b.v[k]) < 0.35 ? 0 : -b.v[k]*restitution
+                    }
+                }
+                kick(b,dt/2)
+            }
+            if (swallowed(b)) {
+                bodies.removeAt(i)
+                absorbed++
+            }
+        }
+        if (contacts) {
+            for (let i = 0; i < bodies.length; i++) {
+                for (let j = i+1; j < bodies.length; j++) resolvePair(bodies[i],bodies[j])
+            }
+        }
+        changed = true
+    }
+
+    function tickPhysics() {
+        let now = game.runtime()
+        remainder += clamp((now-lastTick)/1000,0,0.2)
+        lastTick = now
+        if (bodies.length == 0) {
+            remainder = 0
+            return
+        }
+        while (remainder >= 1/60) {
+            let maxSpeed = 0
+            for (let b of bodies) for (let k = 0; k < 3; k++) maxSpeed = Math.max(maxSpeed,Math.abs(b.v[k]))
+            let n = clamp(Math.ceil(maxSpeed/24),1,8)
+            for (let s = 0; s < n; s++) simulate(1/(60*n))
+            remainder -= 1/60
+        }
+    }
+
+    function renderBodies() {
+        for (let b of bodies) {
+            texX = b.p[0]-0.5
+            texY = b.p[1]-0.5
+            texZ = b.p[2]-0.5
+            for (let k = 0; k < 3; k++) {
+                let eye = k == 0 ? cameraX : (k == 1 ? cameraY : cameraZ)
+                let d = eye-b.p[k]
+                if (Math.abs(d) <= 0.5) continue
+                let sign = d > 0 ? 1 : -1
+                drawGreedyRectangle(k,sign,b.p[k]+sign*0.5,b.p[(k+1)%3]-0.5,b.p[(k+2)%3]-0.5,1,1,b.material)
+            }
+        }
+        texX = 0
+        texY = 0
+        texZ = 0
+    }
+
     function slot(id: number): number {
         let index = ids.indexOf(id)
         if (index >= 0) return index
         ids.push(id)
+        tiles.push(null)
         materialColors.push(13)
         materialTextures.push(TextureStyle.Solid)
         materialScales.push(4)
@@ -197,6 +466,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_create_world
     //% group="World"
     export function createWorld() {
+        clearMovingBlocks()
         chunks = []
         lastChunk = null
         voxelCount = 0
@@ -208,6 +478,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_clear_world
     //% group="World"
     export function clearWorld() {
+        clearMovingBlocks()
         chunks = []
         lastChunk = null
         voxelCount = 0
@@ -325,6 +596,16 @@ namespace Arcade3D {
     ) {
         changed = true
         materialTextures[slot(material)] = style
+        tiles[slot(material)] = null
+    }
+
+    // A nonzero image pixel uses its exact palette color. Zero reveals the shaded base.
+    //% block="set material $material texture image $tile"
+    //% blockId=arcade3d_tile_image group="Textures"
+    //% tile.shadow=screen_image_picker
+    export function setTextureImage(material: number, tile: Image) {
+        tiles[slot(material)] = tile
+        changed = true
     }
 
     //% block="set material $material texture scale to $scale"
@@ -340,7 +621,46 @@ namespace Arcade3D {
         x: number,
         y: number
     ): number {
+        if (activeTile) {
+            let ink = activeTile.getPixel(Math.floor((x - Math.floor(x)) * activeTile.width), Math.floor((y - Math.floor(y)) * activeTile.height))
+            return ink == 0 ? baseColor : ink
+        }
+        // Four is the default scale, giving eight texels per voxel.
         let scale = activeTextureScale
+        if (activeTexture >= TextureStyle.Grass) {
+            let i = Math.floor(x * 32 / scale)
+            let j = Math.floor(y * 32 / scale)
+            let h = (i * 137 + j * 241 + i * j * 37) & 65535
+            h = ((h ^ (h >> 5)) * 211) & 255
+            let dark = Math.max(1, baseColor - 1)
+            let light = Math.min(15, baseColor + 1)
+            let row = j & 7
+            let col = (i + ((j & 8) == 0 ? 0 : 4)) & 7
+            if (activeTexture == TextureStyle.Grass) return h < 27 ? dark : baseColor
+            if (activeTexture == TextureStyle.Leaves) return h < 59 ? dark : (h > 227 ? light : baseColor)
+            if (activeTexture == TextureStyle.Gravel) return h < 42 ? dark : (h > 240 ? light : baseColor)
+            if (activeTexture == TextureStyle.Bark) return (i & 3) == 0 || h < 28 ? dark : baseColor
+            if (activeTexture == TextureStyle.Ripples) {
+                let wave = (i + j * 11) & 15
+                if ((j & 1) == 0 && wave < 4) return light
+                return baseColor
+            }
+            if (activeTexture == TextureStyle.Planks) {
+                if (row == 0 || ((i + ((j & 8) == 0 ? 0 : 8)) & 15) == 0) return dark
+                if (row == 1 && h > 92) return light
+                return row == 5 && (i & 7) < 4 ? dark : baseColor
+            }
+            if (activeTexture == TextureStyle.Brick) {
+                return (j & 3) == 0 || ((i + (j & 4)) & 7) == 0 ? dark : baseColor
+            }
+            if (activeTexture == TextureStyle.Shingles) {
+                if (row == 7 || col == 0) return dark
+                return row == 6 && col > 1 ? light : baseColor
+            }
+            if (activeTexture == TextureStyle.Stone) return row == 0 || col == 0 || h < 17 ? dark : baseColor
+        }
+        x = Math.floor(x * 8)
+        y = Math.floor(y * 8)
 
         if (scale < 1) {
             scale = 1
@@ -371,8 +691,8 @@ namespace Arcade3D {
 
         if (activeTexture == TextureStyle.Dots) {
             if (
-                x % (scale * 2) < 2 &&
-                y % (scale * 2) < 2
+                (x % (scale * 2) + scale * 2) % (scale * 2) < 2 &&
+                (y % (scale * 2) + scale * 2) % (scale * 2) < 2
             ) {
                 return Math.min(15, baseColor + 1)
             }
@@ -418,6 +738,8 @@ namespace Arcade3D {
         let finalZ = dy * sp + rotatedZ * cp
 
         return {
+            u: faceAxis == 0 ? z-texZ : x-texX,
+            v: faceAxis == 1 ? z-texZ : texY-y,
             x: rotatedX,
             y: rotatedY,
             z: finalZ
@@ -428,6 +750,8 @@ namespace Arcade3D {
         let scale = FOCAL_LENGTH * fieldOfView / point.z
 
         return {
+            u: point.u / point.z,
+            v: point.v / point.z,
             x: SCREEN_W / 2 + point.x * scale,
             y: SCREEN_H / 2 - point.y * scale,
             z: point.z
@@ -506,7 +830,7 @@ namespace Arcade3D {
 
     function intersect(a: Point, b: Point): Point {
         let t = (NEAR_PLANE - a.z) / (b.z - a.z)
-        return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: NEAR_PLANE }
+        return { u: a.u + (b.u - a.u) * t, v: a.v + (b.v - a.v) * t, x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: NEAR_PLANE }
     }
 
     // Clip only triangles straddling the near plane.
@@ -596,7 +920,10 @@ namespace Arcade3D {
                             framebuffer.setPixel(
                                 x,
                                 y,
-                                texturePixel(color, x, y)
+                                activeTexture == TextureStyle.Solid && !activeTile ? color :
+                                    texturePixel(color,
+                                        (w1 * p1.u + w2 * p2.u + w3 * p3.u) / inverseZ,
+                                        (w1 * p1.v + w2 * p2.v + w3 * p3.v) / inverseZ)
                             )
                         }
                     }
@@ -906,6 +1233,8 @@ namespace Arcade3D {
             centerZ
         )
 
+        faceAxis = axis
+        activeTile = tiles[slot(material)]
         activeTexture = materialTextures[slot(material)]
 
         if (activeTexture == undefined) {
@@ -1116,6 +1445,7 @@ namespace Arcade3D {
         framebuffer.fill(0)
         clearDepthBuffer()
         renderGreedyWorld()
+        renderBodies()
 
         scene.setBackgroundImage(framebuffer)
     }
@@ -1130,12 +1460,14 @@ namespace Arcade3D {
     export function start() {
         if (!running) previous = scene.backgroundImage()
         mode = RenderMode.ThreeD
+        lastTick = game.runtime()
         running = true
 
         if (!updateInstalled) {
             updateInstalled = true
 
-            game.onUpdateInterval(100, function () {
+            game.onUpdateInterval(50, function () {
+                if (running) tickPhysics()
                 if (changed && running && mode == RenderMode.ThreeD) {
                     render()
                 }
