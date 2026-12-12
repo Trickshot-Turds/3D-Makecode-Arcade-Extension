@@ -1,8 +1,7 @@
 
 {
-    "name": "3darcade",
-    "version": "0.3.1",
-    "description": "3DArcade - A reusable 3D voxel engine for MakeCode Arcade",
+    "name": "3Darcade",
+    "version": "0.4.0",
     "license": "MIT",
     "dependencies": {
         "device": "*"
