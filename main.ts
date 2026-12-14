@@ -1,5 +1,9 @@
 /**
- * 3DArcade 0.9.0 - extension source only
+ * 3DArcade 0.9.1 - extension source only
+ *
+ * 0.9.1:
+ * - Render box: draw only the blocks inside a box, so one world can hold
+ *   separate scenes (e.g. a hidden workbench next to the player's area)
  *
  * 0.9.0:
  * - Tilemap building: turn the current tilemap into a 3D world. Tiles
@@ -164,6 +168,9 @@ namespace Arcade3D {
     let artShadow = 15
     // screen rectangle drawn into by the last render
     let boundMinX = 0, boundMinY = 0, boundMaxX = -1, boundMaxY = -1
+    // only chunks touching this box are drawn (when boxOn)
+    let boxOn = false
+    let boxX1 = 0, boxY1 = 0, boxZ1 = 0, boxX2 = 0, boxY2 = 0, boxZ2 = 0
     let materialTextures: TextureStyle[] = []
     let materialScales: number[] = []
 
@@ -712,6 +719,28 @@ namespace Arcade3D {
     export function setDithering(enabled: boolean) {
         changed = true
         ditherOn = enabled
+    }
+
+    /**
+     * Draw only blocks inside this box (whole 8x8x8 chunks that touch it
+     * are drawn). Keep separate scenes in chunks that don't share space.
+     */
+    //% block="only render blocks from x $x1 y $y1 z $z1 to x $x2 y $y2 z $z2"
+    //% blockId=arcade3d_render_box group="Rendering"
+    export function setRenderBox(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number) {
+        changed = true
+        boxOn = true
+        boxX1 = Math.min(x1, x2); boxX2 = Math.max(x1, x2)
+        boxY1 = Math.min(y1, y2); boxY2 = Math.max(y1, y2)
+        boxZ1 = Math.min(z1, z2); boxZ2 = Math.max(z1, z2)
+    }
+
+    /** Render every block again. */
+    //% block="render all blocks"
+    //% blockId=arcade3d_render_all group="Rendering"
+    export function clearRenderBox() {
+        changed = true
+        boxOn = false
     }
 
     /** Screen rectangle [minX, minY, maxX, maxY] the last render drew into (maxX < minX if nothing). */
@@ -1544,6 +1573,7 @@ namespace Arcade3D {
         }
         dirty = false
         for (let p of chunks) {
+            if (boxOn && (p.x > boxX2 || p.x + 7 < boxX1 || p.y > boxY2 || p.y + 7 < boxY1 || p.z > boxZ2 || p.z + 7 < boxZ1)) continue
             let m = p.mesh
             for (let i = 0; i < m.length; i += 8) {
                 let axis = m[i]
