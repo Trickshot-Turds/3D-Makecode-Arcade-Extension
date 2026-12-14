@@ -1,5 +1,16 @@
 /**
- * 3DArcade 0.7.0 - extension source only
+ * 3DArcade 0.8.0 - extension source only
+ *
+ * 0.8.0 (optimised):
+ * - Rasterizer steps edge functions incrementally (no per-pixel calls
+ *   or divisions)
+ * - Greedy meshes are cached per chunk; only chunks whose blocks
+ *   changed (and touching neighbours) are re-meshed
+ * - Faster block reads while meshing, no per-slice allocations
+ * - Shade ramps: give a material its own light-to-dark palette
+ *   colours instead of "base colour minus 1, 2, 3"
+ * - Ordered dithering between ramp colours for smooth shading
+ * - drawnBounds(): screen rectangle that the last render drew into
  * Reusable XYZ voxel engine for MakeCode Arcade
  *
  * Features:
@@ -90,14 +101,24 @@ namespace Arcade3D {
         z: number
         cells: number[]
         count: number
+        mesh: number[]      // cached greedy rectangles, 8 numbers each
+        dirty: boolean      // blocks changed since the mesh was built
         constructor(x: number, y: number, z: number) {
             this.x = x
             this.y = y
             this.z = z
             this.cells = []
             this.count = 0
+            this.mesh = []
+            this.dirty = true
             for (let i = 0; i < 512; i++) this.cells.push(0)
         }
+    }
+
+    // Mark a chunk (if it exists) as needing a new mesh.
+    function touchChunk(x: number, y: number, z: number) {
+        let p = lookup(x, y, z, false)
+        if (p) p.dirty = true
     }
     let faceAxis = 0
     let tiles: Image[] = []
@@ -118,6 +139,17 @@ namespace Arcade3D {
     let previous: Image = null
     let ids: number[] = []
     let materialColors: number[] = []
+    let materialRamps: number[][] = []
+    let ditherOn = false
+    // 4x4 ordered-dither thresholds (0..1)
+    const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+    for (let i = 0; i < 16; i++) BAYER[i] = (BAYER[i] + 0.5) / 16
+    // set by shadeMaterial for the face being drawn: pixels use
+    // shadeAlt instead of the main colour where dither < shadeMix
+    let shadeAlt = 0
+    let shadeMix = 0
+    // screen rectangle drawn into by the last render
+    let boundMinX = 0, boundMinY = 0, boundMaxX = -1, boundMaxY = -1
     let materialTextures: TextureStyle[] = []
     let materialScales: number[] = []
 
@@ -422,6 +454,7 @@ namespace Arcade3D {
         if (index >= 0) return index
         ids.push(id)
         tiles.push(null)
+        materialRamps.push(null)
         materialColors.push(13)
         materialTextures.push(TextureStyle.Solid)
         materialScales.push(4)
@@ -496,10 +529,20 @@ namespace Arcade3D {
         p.cells[i] = id
         voxelCount += delta
         p.count += delta
+        p.dirty = true
+        // a block on a chunk's edge also changes its neighbour's faces
+        let fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z)
+        let lx = fx - p.x, ly = fy - p.y, lz = fz - p.z
         if (p.count == 0) {
             chunks.removeAt(chunks.indexOf(p))
             lastChunk = null
         }
+        if (lx == 0) touchChunk(fx - 1, fy, fz)
+        if (lx == 7) touchChunk(fx + 1, fy, fz)
+        if (ly == 0) touchChunk(fx, fy - 1, fz)
+        if (ly == 7) touchChunk(fx, fy + 1, fz)
+        if (lz == 0) touchChunk(fx, fy, fz - 1)
+        if (lz == 7) touchChunk(fx, fy, fz + 1)
         dirty = true
         changed = true
     }
@@ -629,6 +672,41 @@ namespace Arcade3D {
     // TEXTURE BLOCKS
     // ==================================================
 
+    /**
+     * Give a material its own shading colours, brightest first, e.g.
+     * [4, 3] or [13, 12, 11, 10]. Faces turned away from the sun use the
+     * later colours. An empty list goes back to classic shading.
+     */
+    //% block="set material $material shades $colors"
+    //% blockId=arcade3d_material_shades
+    //% group="Materials"
+    export function setMaterialShades(material: number, colors: number[]) {
+        changed = true
+        let ramp: number[] = []
+        if (colors) for (let c of colors) ramp.push(clamp(Math.floor(c), 1, 15))
+        materialRamps[slot(material)] = ramp.length > 0 ? ramp : null
+    }
+
+    /**
+     * Smooth shading: blend between a material's shade colours with an
+     * ordered dither pattern. Only affects materials with shades.
+     */
+    //% block="smooth shading (dither) $enabled"
+    //% blockId=arcade3d_dither
+    //% group="Materials"
+    export function setDithering(enabled: boolean) {
+        changed = true
+        ditherOn = enabled
+    }
+
+    /** Screen rectangle [minX, minY, maxX, maxY] the last render drew into (maxX < minX if nothing). */
+    //% block="last render bounds"
+    //% blockId=arcade3d_drawn_bounds
+    //% group="Rendering"
+    export function drawnBounds(): number[] {
+        return [boundMinX, boundMinY, boundMaxX, boundMaxY]
+    }
+
     //% block="set material $material texture to $style"
     //% blockId=arcade3d_material_texture
     //% group="Textures"
@@ -674,900 +752,4 @@ namespace Arcade3D {
             let j = Math.floor(y * 32 / scale)
             let h = (i * 137 + j * 241 + i * j * 37) & 65535
             h = ((h ^ (h >> 5)) * 211) & 255
-            let dark = Math.max(1, baseColor - 1)
-            let light = Math.min(15, baseColor + 1)
-            let row = j & 7
-            let col = (i + ((j & 8) == 0 ? 0 : 4)) & 7
-            if (activeTexture == TextureStyle.Grass) return h < 27 ? dark : baseColor
-            if (activeTexture == TextureStyle.Leaves) return h < 59 ? dark : (h > 227 ? light : baseColor)
-            if (activeTexture == TextureStyle.Gravel) return h < 42 ? dark : (h > 240 ? light : baseColor)
-            if (activeTexture == TextureStyle.Bark) return (i & 3) == 0 || h < 28 ? dark : baseColor
-            if (activeTexture == TextureStyle.Ripples) {
-                let wave = (i + j * 11) & 15
-                if ((j & 1) == 0 && wave < 4) return light
-                return baseColor
-            }
-            if (activeTexture == TextureStyle.Planks) {
-                if (row == 0 || ((i + ((j & 8) == 0 ? 0 : 8)) & 15) == 0) return dark
-                if (row == 1 && h > 92) return light
-                return row == 5 && (i & 7) < 4 ? dark : baseColor
-            }
-            if (activeTexture == TextureStyle.Brick) {
-                return (j & 3) == 0 || ((i + (j & 4)) & 7) == 0 ? dark : baseColor
-            }
-            if (activeTexture == TextureStyle.Shingles) {
-                if (row == 7 || col == 0) return dark
-                return row == 6 && col > 1 ? light : baseColor
-            }
-            if (activeTexture == TextureStyle.Stone) return row == 0 || col == 0 || h < 17 ? dark : baseColor
-        }
-        x = Math.floor(x * 8)
-        y = Math.floor(y * 8)
-
-        if (scale < 1) {
-            scale = 1
-        }
-
-        if (activeTexture == TextureStyle.Solid) {
-            return baseColor
-        }
-
-        if (activeTexture == TextureStyle.Checker) {
-            if (
-                (Math.floor(x / scale) +
-                Math.floor(y / scale)) % 2 == 0
-            ) {
-                return baseColor
-            }
-
-            return Math.max(1, baseColor - 1)
-        }
-
-        if (activeTexture == TextureStyle.Stripes) {
-            if (Math.floor(x / scale) % 2 == 0) {
-                return baseColor
-            }
-
-            return Math.max(1, baseColor - 2)
-        }
-
-        if (activeTexture == TextureStyle.Dots) {
-            if (
-                (x % (scale * 2) + scale * 2) % (scale * 2) < 2 &&
-                (y % (scale * 2) + scale * 2) % (scale * 2) < 2
-            ) {
-                return Math.min(15, baseColor + 1)
-            }
-
-            return baseColor
-        }
-
-        if (activeTexture == TextureStyle.Grain) {
-            let noise = (x * 13 + y * 7 + x * y) % 5
-
-            if (noise == 0) {
-                return Math.max(1, baseColor - 2)
-            }
-
-            if (noise == 1) {
-                return Math.min(15, baseColor + 1)
-            }
-
-            return baseColor
-        }
-
-        return baseColor
-    }
-
-    // ==================================================
-    // CAMERA
-    // ==================================================
-
-    function transformPoint(x: number, y: number, z: number): Point {
-        let dx = x - cameraX
-        let dy = y - cameraY
-        let dz = z - cameraZ
-
-        let cy = Math.cos(cameraYaw)
-        let sy = Math.sin(cameraYaw)
-        let cp = Math.cos(cameraPitch)
-        let sp = Math.sin(cameraPitch)
-
-        let rotatedX = dx * cy - dz * sy
-        let rotatedZ = dx * sy + dz * cy
-
-        let rotatedY = dy * cp - rotatedZ * sp
-        let finalZ = dy * sp + rotatedZ * cp
-
-        return {
-            u: faceAxis == 0 ? z-texZ : x-texX,
-            v: faceAxis == 1 ? z-texZ : texY-y,
-            x: rotatedX,
-            y: rotatedY,
-            z: finalZ
-        }
-    }
-
-    function projectPoint(point: Point): Point {
-        let scale = FOCAL_LENGTH * fieldOfView / point.z
-
-        return {
-            u: point.u / point.z,
-            v: point.v / point.z,
-            x: SCREEN_W / 2 + point.x * scale,
-            y: SCREEN_H / 2 - point.y * scale,
-            z: point.z
-        }
-    }
-
-    //% block="set camera position x $x y $y z $z"
-    //% blockId=arcade3d_camera_position
-    //% group="Camera"
-    export function setCameraPosition(x: number, y: number, z: number) {
-        changed = true
-        cameraX = x
-        cameraY = y
-        cameraZ = z
-    }
-
-    //% block="set camera rotation yaw $yaw pitch $pitch"
-    //% blockId=arcade3d_camera_rotation
-    //% group="Camera"
-    export function setCameraRotation(yaw: number, pitch: number) {
-        changed = true
-        cameraYaw = yaw
-        cameraPitch = clamp(pitch, -1.4, 1.4)
-    }
-
-    //% block="move camera forward $forward sideways $sideways vertical $vertical"
-    //% blockId=arcade3d_camera_move
-    //% group="Camera"
-    export function moveCamera(
-        forward: number,
-        sideways: number,
-        vertical: number
-    ) {
-        changed = true
-        cameraX += Math.sin(cameraYaw) * forward +
-            Math.cos(cameraYaw) * sideways
-
-        cameraZ += Math.cos(cameraYaw) * forward -
-            Math.sin(cameraYaw) * sideways
-
-        cameraY += vertical
-    }
-
-    //% block="set field of view to $value"
-    //% blockId=arcade3d_field_of_view
-    //% group="Camera"
-    export function setFieldOfView(value: number) {
-        changed = true
-        fieldOfView = clamp(value, 0.3, 2)
-    }
-
-    // ==================================================
-    // DEPTH BUFFER
-    // ==================================================
-
-    function clearDepthBuffer() {
-        if (depthBuffer.length == 0) {
-            for (let i = 0; i < SCREEN_W * SCREEN_H; i++) depthBuffer.push(0)
-        } else {
-            for (let i = 0; i < depthBuffer.length; i++) depthBuffer[i] = 0
-        }
-    }
-
-    // ==================================================
-    // TRIANGLE RASTERIZER
-    // ==================================================
-
-    function edgeFunction(
-        ax: number, ay: number,
-        bx: number, by: number,
-        px: number, py: number
-    ): number {
-        return (px - ax) * (by - ay) -
-            (py - ay) * (bx - ax)
-    }
-
-    function intersect(a: Point, b: Point): Point {
-        let t = (NEAR_PLANE - a.z) / (b.z - a.z)
-        return { u: a.u + (b.u - a.u) * t, v: a.v + (b.v - a.v) * t, x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: NEAR_PLANE }
-    }
-
-    // Clip only triangles straddling the near plane.
-    function drawTriangle(a: Point, b: Point, c: Point, color: number) {
-        if (a.z >= NEAR_PLANE && b.z >= NEAR_PLANE && c.z >= NEAR_PLANE) {
-            raster(a, b, c, color)
-            return
-        }
-        if (a.z < NEAR_PLANE && b.z < NEAR_PLANE && c.z < NEAR_PLANE) return
-        let poly: Point[] = []
-        let prev = c
-        for (let next of [a, b, c]) {
-            if ((prev.z >= NEAR_PLANE) != (next.z >= NEAR_PLANE)) poly.push(intersect(prev, next))
-            if (next.z >= NEAR_PLANE) poly.push(next)
-            prev = next
-        }
-        for (let i = 2; i < poly.length; i++) raster(poly[0], poly[i - 1], poly[i], color)
-    }
-
-    function raster(a: Point, b: Point, c: Point, color: number) {
-        let p1 = projectPoint(a)
-        let p2 = projectPoint(b)
-        let p3 = projectPoint(c)
-
-        let minX = Math.max(
-            0,
-            Math.floor(Math.min(p1.x, Math.min(p2.x, p3.x)))
-        )
-
-        let maxX = Math.min(
-            SCREEN_W - 1,
-            Math.ceil(Math.max(p1.x, Math.max(p2.x, p3.x)))
-        )
-
-        let minY = Math.max(
-            0,
-            Math.floor(Math.min(p1.y, Math.min(p2.y, p3.y)))
-        )
-
-        let maxY = Math.min(
-            SCREEN_H - 1,
-            Math.ceil(Math.max(p1.y, Math.max(p2.y, p3.y)))
-        )
-
-        let area = edgeFunction(
-            p1.x, p1.y,
-            p2.x, p2.y,
-            p3.x, p3.y
-        )
-
-        if (Math.abs(area) < 0.001) {
-            return
-        }
-
-        for (let y = minY; y <= maxY; y++) {
-            for (let x = minX; x <= maxX; x++) {
-                let px = x + 0.5
-                let py = y + 0.5
-
-                let w1 = edgeFunction(
-                    p2.x, p2.y,
-                    p3.x, p3.y,
-                    px, py
-                ) / area
-
-                let w2 = edgeFunction(
-                    p3.x, p3.y,
-                    p1.x, p1.y,
-                    px, py
-                ) / area
-
-                let w3 = 1 - w1 - w2
-
-                if (w1 >= 0 && w2 >= 0 && w3 >= 0) {
-                    let inverseZ =
-                        w1 / p1.z +
-                        w2 / p2.z +
-                        w3 / p3.z
-
-                    if (inverseZ > 0) {
-                        let z = inverseZ
-                        let index = y * SCREEN_W + x
-
-                        if (z > depthBuffer[index]) {
-                            depthBuffer[index] = z
-
-                            framebuffer.setPixel(
-                                x,
-                                y,
-                                activeTexture == TextureStyle.Solid && !activeTile ? color :
-                                    texturePixel(color,
-                                        (w1 * p1.u + w2 * p2.u + w3 * p3.u) / inverseZ,
-                                        (w1 * p1.v + w2 * p2.v + w3 * p3.v) / inverseZ)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // ==================================================
-    // QUAD DRAWING
-    // ==================================================
-
-    function drawWorldQuad(
-        x1: number, y1: number, z1: number,
-        x2: number, y2: number, z2: number,
-        x3: number, y3: number, z3: number,
-        x4: number, y4: number, z4: number,
-        color: number
-    ) {
-        let a = transformPoint(x1, y1, z1)
-        let b = transformPoint(x2, y2, z2)
-        let c = transformPoint(x3, y3, z3)
-        let d = transformPoint(x4, y4, z4)
-
-        drawTriangle(a, b, c, color)
-        drawTriangle(a, c, d, color)
-    }
-
-    // ==================================================
-    // LIGHTING AND SHADOWS
-    // ==================================================
-
-    function isVoxelShadowed(
-        x: number,
-        y: number,
-        z: number
-    ): boolean {
-        if (!shadowsEnabled) {
-            return false
-        }
-
-        // Step away from the surface in the direction of the sun.
-        for (let step = 1; step <= 8; step++) {
-            let distance = step * 0.5
-
-            let sx = Math.floor(x + sunX * distance)
-            let sy = Math.floor(y + sunY * distance)
-            let sz = Math.floor(z + sunZ * distance)
-
-            if (readBlock(sx, sy, sz) != AIR) {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    function shadeMaterial(
-        material: number,
-        face: number,
-        x: number,
-        y: number,
-        z: number
-    ): number {
-        let nx = 0
-        let ny = 0
-        let nz = 0
-
-        // Face IDs:
-        // 0 = +X, 1 = -X, 2 = +Y,
-        // 3 = -Y, 4 = +Z, 5 = -Z
-
-        if (face == 0) nx = 1
-        else if (face == 1) nx = -1
-        else if (face == 2) ny = 1
-        else if (face == 3) ny = -1
-        else if (face == 4) nz = 1
-        else nz = -1
-
-        let dot = nx * sunX + ny * sunY + nz * sunZ
-        let direct = Math.max(0, dot)
-
-        let brightness = ambientLight +
-            direct * directionalStrength
-
-        if (direct > 0 && isVoxelShadowed(x, y, z)) {
-            brightness = ambientLight
-        }
-
-        brightness = clamp(brightness, 0.1, 1)
-
-        let base = getMaterialColor(material)
-
-        if (brightness >= 0.8) {
-            return base
-        }
-
-        if (brightness >= 0.55) {
-            return Math.max(1, base - 1)
-        }
-
-        if (brightness >= 0.3) {
-            return Math.max(1, base - 2)
-        }
-
-        return Math.max(1, base - 3)
-    }
-
-    //% block="set ambient light to $value"
-    //% blockId=arcade3d_set_ambient
-    //% group="Lighting"
-    export function setAmbientLight(value: number) {
-        changed = true
-        ambientLight = clamp(value, 0, 1)
-    }
-
-    //% block="set directional light strength to $value"
-    //% blockId=arcade3d_set_directional_strength
-    //% group="Lighting"
-    export function setDirectionalLightStrength(value: number) {
-        changed = true
-        directionalStrength = clamp(value, 0, 1)
-    }
-
-    //% block="set sun direction x $x y $y z $z"
-    //% blockId=arcade3d_set_sun_direction
-    //% group="Lighting"
-    export function setSunDirection(
-        x: number,
-        y: number,
-        z: number
-    ) {
-        changed = true
-        let length = Math.sqrt(x * x + y * y + z * z)
-
-        if (length > 0) {
-            sunX = x / length
-            sunY = y / length
-            sunZ = z / length
-        }
-    }
-
-    //% block="enable voxel shadows $enabled"
-    //% blockId=arcade3d_set_shadows
-    //% group="Lighting"
-    export function setShadows(enabled: boolean) {
-        changed = true
-        shadowsEnabled = enabled
-    }
-
-    // ==================================================
-    // GREEDY MESHING HELPERS
-    // ==================================================
-
-    // For each axis:
-    // X faces use U=Y and V=Z.
-    // Y faces use U=Z and V=X.
-    // Z faces use U=X and V=Y.
-
-    function readAxisBlock(
-        axis: number,
-        axisPosition: number,
-        u: number,
-        v: number
-    ): number {
-        if (axis == 0) {
-            return readBlock(axisPosition, u, v)
-        }
-
-        if (axis == 1) {
-            return readBlock(v, axisPosition, u)
-        }
-
-        return readBlock(u, v, axisPosition)
-    }
-
-    function getFaceMaterial(
-        axis: number,
-        sign: number,
-        slice: number,
-        u: number,
-        v: number
-    ): number {
-        let voxelPosition = slice
-        let neighborPosition = slice - 1
-
-        if (sign > 0) {
-            voxelPosition = slice - 1
-            neighborPosition = slice
-        }
-
-        let material = readAxisBlock(
-            axis,
-            voxelPosition,
-            u,
-            v
-        )
-
-        let neighbor = readAxisBlock(
-            axis,
-            neighborPosition,
-            u,
-            v
-        )
-
-        if (material == AIR || neighbor != AIR) {
-            return AIR
-        }
-
-        return material
-    }
-
-    function drawGreedyRectangle(
-        axis: number,
-        sign: number,
-        plane: number,
-        u: number,
-        v: number,
-        width: number,
-        height: number,
-        material: number
-    ) {
-        let x1 = 0
-        let y1 = 0
-        let z1 = 0
-
-        let x2 = 0
-        let y2 = 0
-        let z2 = 0
-
-        let x3 = 0
-        let y3 = 0
-        let z3 = 0
-
-        let x4 = 0
-        let y4 = 0
-        let z4 = 0
-
-        if (axis == 0) {
-            x1 = plane
-            y1 = u
-            z1 = v
-
-            x2 = plane
-            y2 = u + width
-            z2 = v
-
-            x3 = plane
-            y3 = u + width
-            z3 = v + height
-
-            x4 = plane
-            y4 = u
-            z4 = v + height
-        } else if (axis == 1) {
-            x1 = v
-            y1 = plane
-            z1 = u
-
-            x2 = v
-            y2 = plane
-            z2 = u + width
-
-            x3 = v + height
-            y3 = plane
-            z3 = u + width
-
-            x4 = v + height
-            y4 = plane
-            z4 = u
-        } else {
-            x1 = u
-            y1 = v
-            z1 = plane
-
-            x2 = u + width
-            y2 = v
-            z2 = plane
-
-            x3 = u + width
-            y3 = v + height
-            z3 = plane
-
-            x4 = u
-            y4 = v + height
-            z4 = plane
-        }
-
-        let face = 0
-
-        if (axis == 0 && sign > 0) face = 0
-        else if (axis == 0) face = 1
-        else if (axis == 1 && sign > 0) face = 2
-        else if (axis == 1) face = 3
-        else if (axis == 2 && sign > 0) face = 4
-        else face = 5
-
-        let centerX = (x1 + x2 + x3 + x4) / 4
-        let centerY = (y1 + y2 + y3 + y4) / 4
-        let centerZ = (z1 + z2 + z3 + z4) / 4
-
-        let color = shadeMaterial(
-            material,
-            face,
-            centerX,
-            centerY,
-            centerZ
-        )
-
-        faceAxis = axis
-        activeTile = tiles[slot(material)]
-        activeTexture = materialTextures[slot(material)]
-
-        if (activeTexture == undefined) {
-            activeTexture = TextureStyle.Solid
-        }
-
-        activeTextureScale = materialScales[slot(material)]
-
-        if (activeTextureScale == undefined) {
-            activeTextureScale = 4
-        }
-
-        drawWorldQuad(
-            x1, y1, z1,
-            x2, y2, z2,
-            x3, y3, z3,
-            x4, y4, z4,
-            color
-        )
-    }
-
-    // ==================================================
-    // GREEDY MESHING
-    // ==================================================
-
-    function renderGreedyDirection(
-        axis: number,
-        sign: number,
-        minX: number, maxX: number,
-        minY: number, maxY: number,
-        minZ: number, maxZ: number
-    ) {
-        let sliceMin = minX
-        let sliceMax = maxX
-        let uMin = minY
-        let uMax = maxY
-        let vMin = minZ
-        let vMax = maxZ
-
-        if (axis == 1) {
-            sliceMin = minY
-            sliceMax = maxY
-            uMin = minZ
-            uMax = maxZ
-            vMin = minX
-            vMax = maxX
-        } else if (axis == 2) {
-            sliceMin = minZ
-            sliceMax = maxZ
-            uMin = minX
-            uMax = maxX
-            vMin = minY
-            vMax = maxY
-        }
-
-        let uCount = uMax - uMin + 1
-        let vCount = vMax - vMin + 1
-
-        // The final slice exposes the positive outer boundary.
-        for (
-            let slice = sliceMin + (sign > 0 ? 1 : 0);
-            slice <= sliceMax + (sign > 0 ? 1 : 0);
-            slice++
-        ) {
-            let mask: number[] = []
-
-            for (let i = 0; i < uCount * vCount; i++) {
-                mask.push(AIR)
-            }
-
-            // Build the face mask for this slice.
-            for (let v = 0; v < vCount; v++) {
-                for (let u = 0; u < uCount; u++) {
-                    let material = getFaceMaterial(
-                        axis,
-                        sign,
-                        slice,
-                        u + uMin,
-                        v + vMin
-                    )
-
-                    mask[v * uCount + u] = material
-                }
-            }
-
-            // Merge equal neighboring material faces.
-            for (let v = 0; v < vCount; v++) {
-                for (let u = 0; u < uCount; u++) {
-                    let index = v * uCount + u
-                    let material = mask[index]
-
-                    if (material == AIR) {
-                        continue
-                    }
-
-                    let rectangleWidth = 1
-
-                    while (
-                        u + rectangleWidth < uCount &&
-                        mask[index + rectangleWidth] == material
-                    ) {
-                        rectangleWidth++
-                    }
-
-                    let rectangleHeight = 1
-                    let canGrow = true
-
-                    while (
-                        v + rectangleHeight < vCount &&
-                        canGrow
-                    ) {
-                        for (
-                            let checkU = 0;
-                            checkU < rectangleWidth;
-                            checkU++
-                        ) {
-                            let checkIndex =
-                                (v + rectangleHeight) * uCount +
-                                u + checkU
-
-                            if (mask[checkIndex] != material) {
-                                canGrow = false
-                            }
-                        }
-
-                        if (canGrow) {
-                            rectangleHeight++
-                        }
-                    }
-
-                    // Mark merged mask cells as empty.
-                    for (
-                        let clearV = 0;
-                        clearV < rectangleHeight;
-                        clearV++
-                    ) {
-                        for (
-                            let clearU = 0;
-                            clearU < rectangleWidth;
-                            clearU++
-                        ) {
-                            let clearIndex =
-                                (v + clearV) * uCount +
-                                u + clearU
-
-                            mask[clearIndex] = AIR
-                        }
-                    }
-
-                    mesh.push(axis)
-                    mesh.push(sign)
-                    mesh.push(slice)
-                    mesh.push(u + uMin)
-                    mesh.push(v + vMin)
-                    mesh.push(rectangleWidth)
-                    mesh.push(rectangleHeight)
-                    mesh.push(material)
-                }
-            }
-        }
-    }
-
-    function renderGreedyWorld() {
-        if (dirty) {
-            mesh = []
-            for (let p of chunks) {
-                for (let axis = 0; axis < 3; axis++) {
-                    for (let sign = -1; sign <= 1; sign += 2) {
-                        renderGreedyDirection(axis, sign, p.x, p.x + 7, p.y, p.y + 7, p.z, p.z + 7)
-                    }
-                }
-            }
-            dirty = false
-        }
-        for (let i = 0; i < mesh.length; i += 8) {
-            let axis = mesh[i]
-            let eye = axis == 0 ? cameraX : (axis == 1 ? cameraY : cameraZ)
-            if ((eye - mesh[i + 2]) * mesh[i + 1] <= 0) continue
-            drawGreedyRectangle(axis, mesh[i+1], mesh[i+2], mesh[i+3], mesh[i+4], mesh[i+5], mesh[i+6], mesh[i+7])
-        }
-    }
-
-    //% block="change rendering to $newMode"
-    //% blockId=arcade3d_change_rendering
-    //% group="Rendering"
-    //% weight=120
-    export function changeRendering(newMode: RenderMode) {
-        if (newMode == RenderMode.ThreeD) start()
-        else stop()
-    }
-
-    //% block="get rendering mode"
-    //% blockId=arcade3d_get_rendering_mode
-    //% group="Rendering"
-    export function getRenderingMode(): RenderMode {
-        return mode
-    }
-
-    //% block="render 3D world"
-    //% blockId=arcade3d_render
-    //% group="Rendering"
-    export function render() {
-        if (!running || mode != RenderMode.ThreeD) {
-            return
-        }
-
-        changed = false
-        framebuffer.fill(0)
-        clearDepthBuffer()
-        renderGreedyWorld()
-        renderBodies()
-
-        scene.setBackgroundImage(framebuffer)
-    }
-
-    // ==================================================
-    // ENGINE CONTROLS
-    // ==================================================
-
-    //% block="start 3D engine"
-    //% blockId=arcade3d_start
-    //% group="Engine"
-    export function start() {
-        if (!running) previous = scene.backgroundImage()
-        mode = RenderMode.ThreeD
-        lastTick = game.runtime()
-        running = true
-
-        if (!updateInstalled) {
-            updateInstalled = true
-
-            game.onUpdateInterval(50, function () {
-                if (running) tickPhysics()
-                if (changed && running && mode == RenderMode.ThreeD) {
-                    render()
-                }
-            })
-        }
-
-        render()
-    }
-
-    //% block="stop 3D engine"
-    //% blockId=arcade3d_stop
-    //% group="Engine"
-    export function stop() {
-        if (running && previous) scene.setBackgroundImage(previous)
-        previous = null
-        mode = RenderMode.TwoD
-        running = false
-    }
-
-    //% block="is 3D engine running"
-    //% blockId=arcade3d_is_running
-    //% group="Engine"
-    export function isRunning(): boolean {
-        return running
-    }
-
-    // ==================================================
-    // INFORMATION
-    // ==================================================
-
-    //% block="get voxel count"
-    //% blockId=arcade3d_voxel_count
-    //% group="Information"
-    export function getVoxelCount(): number {
-        return voxelCount
-    }
-
-    //% block="get camera X"
-    //% blockId=arcade3d_camera_x
-    //% group="Information"
-    export function getCameraX(): number {
-        return cameraX
-    }
-
-    //% block="get camera Y"
-    //% blockId=arcade3d_camera_y
-    //% group="Information"
-    export function getCameraY(): number {
-        return cameraY
-    }
-
-    //% block="get camera Z"
-    //% blockId=arcade3d_camera_z
-    //% group="Information"
-    export function getCameraZ(): number {
-        return cameraZ
-    }
-
-    // Initialize built-in material defaults.
-    initializeMaterials()
-}
+            let dark = Math.
