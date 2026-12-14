@@ -1,5 +1,14 @@
 /**
- * 3DArcade 0.8.0 - extension source only
+ * 3DArcade 0.9.0 - extension source only
+ *
+ * 0.9.0:
+ * - Tilemap building: turn the current tilemap into a 3D world. Tiles
+ *   become columns of blocks (a material, or textured with the tile's
+ *   own art), walls and an optional floor are filled in, and the 3D
+ *   world can follow tile changes and level switches automatically
+ * - Shaded tile art: textured faces turned away from the sun get a
+ *   dithered shadow so tile-art blocks still look 3D
+ * - Camera helpers to follow a sprite through the 3D tilemap
  *
  * 0.8.0 (optimised):
  * - Rasterizer steps edge functions incrementally (no per-pixel calls
@@ -148,6 +157,11 @@ namespace Arcade3D {
     // shadeAlt instead of the main colour where dither < shadeMix
     let shadeAlt = 0
     let shadeMix = 0
+    // textured faces (tile art) turned away from the sun: pixels where
+    // dither < artMix use artShadow
+    let materialArtShade: boolean[] = []
+    let artMix = 0
+    let artShadow = 15
     // screen rectangle drawn into by the last render
     let boundMinX = 0, boundMinY = 0, boundMaxX = -1, boundMaxY = -1
     let materialTextures: TextureStyle[] = []
@@ -455,6 +469,7 @@ namespace Arcade3D {
         ids.push(id)
         tiles.push(null)
         materialRamps.push(null)
+        materialArtShade.push(false)
         materialColors.push(13)
         materialTextures.push(TextureStyle.Solid)
         materialScales.push(4)
@@ -752,4 +767,1178 @@ namespace Arcade3D {
             let j = Math.floor(y * 32 / scale)
             let h = (i * 137 + j * 241 + i * j * 37) & 65535
             h = ((h ^ (h >> 5)) * 211) & 255
-            let dark = Math.
+            let dark = Math.max(1, baseColor - 1)
+            let light = Math.min(15, baseColor + 1)
+            let row = j & 7
+            let col = (i + ((j & 8) == 0 ? 0 : 4)) & 7
+            if (activeTexture == TextureStyle.Grass) return h < 27 ? dark : baseColor
+            if (activeTexture == TextureStyle.Leaves) return h < 59 ? dark : (h > 227 ? light : baseColor)
+            if (activeTexture == TextureStyle.Gravel) return h < 42 ? dark : (h > 240 ? light : baseColor)
+            if (activeTexture == TextureStyle.Bark) return (i & 3) == 0 || h < 28 ? dark : baseColor
+            if (activeTexture == TextureStyle.Ripples) {
+                let wave = (i + j * 11) & 15
+                if ((j & 1) == 0 && wave < 4) return light
+                return baseColor
+            }
+            if (activeTexture == TextureStyle.Planks) {
+                if (row == 0 || ((i + ((j & 8) == 0 ? 0 : 8)) & 15) == 0) return dark
+                if (row == 1 && h > 92) return light
+                return row == 5 && (i & 7) < 4 ? dark : baseColor
+            }
+            if (activeTexture == TextureStyle.Brick) {
+                return (j & 3) == 0 || ((i + (j & 4)) & 7) == 0 ? dark : baseColor
+            }
+            if (activeTexture == TextureStyle.Shingles) {
+                if (row == 7 || col == 0) return dark
+                return row == 6 && col > 1 ? light : baseColor
+            }
+            if (activeTexture == TextureStyle.Stone) return row == 0 || col == 0 || h < 17 ? dark : baseColor
+        }
+        x = Math.floor(x * 8)
+        y = Math.floor(y * 8)
+
+        if (scale < 1) {
+            scale = 1
+        }
+
+        if (activeTexture == TextureStyle.Solid) {
+            return baseColor
+        }
+
+        if (activeTexture == TextureStyle.Checker) {
+            if (
+                (Math.floor(x / scale) +
+                Math.floor(y / scale)) % 2 == 0
+            ) {
+                return baseColor
+            }
+
+            return Math.max(1, baseColor - 1)
+        }
+
+        if (activeTexture == TextureStyle.Stripes) {
+            if (Math.floor(x / scale) % 2 == 0) {
+                return baseColor
+            }
+
+            return Math.max(1, baseColor - 2)
+        }
+
+        if (activeTexture == TextureStyle.Dots) {
+            if (
+                (x % (scale * 2) + scale * 2) % (scale * 2) < 2 &&
+                (y % (scale * 2) + scale * 2) % (scale * 2) < 2
+            ) {
+                return Math.min(15, baseColor + 1)
+            }
+
+            return baseColor
+        }
+
+        if (activeTexture == TextureStyle.Grain) {
+            let noise = (x * 13 + y * 7 + x * y) % 5
+
+            if (noise == 0) {
+                return Math.max(1, baseColor - 2)
+            }
+
+            if (noise == 1) {
+                return Math.min(15, baseColor + 1)
+            }
+
+            return baseColor
+        }
+
+        return baseColor
+    }
+
+    // ==================================================
+    // CAMERA
+    // ==================================================
+
+    function transformPoint(x: number, y: number, z: number): Point {
+        let dx = x - cameraX
+        let dy = y - cameraY
+        let dz = z - cameraZ
+
+        let cy = Math.cos(cameraYaw)
+        let sy = Math.sin(cameraYaw)
+        let cp = Math.cos(cameraPitch)
+        let sp = Math.sin(cameraPitch)
+
+        let rotatedX = dx * cy - dz * sy
+        let rotatedZ = dx * sy + dz * cy
+
+        let rotatedY = dy * cp - rotatedZ * sp
+        let finalZ = dy * sp + rotatedZ * cp
+
+        return {
+            u: faceAxis == 0 ? z-texZ : x-texX,
+            v: faceAxis == 1 ? z-texZ : texY-y,
+            x: rotatedX,
+            y: rotatedY,
+            z: finalZ
+        }
+    }
+
+    function projectPoint(point: Point): Point {
+        let scale = FOCAL_LENGTH * fieldOfView / point.z
+
+        return {
+            u: point.u / point.z,
+            v: point.v / point.z,
+            x: SCREEN_W / 2 + point.x * scale,
+            y: SCREEN_H / 2 - point.y * scale,
+            z: point.z
+        }
+    }
+
+    //% block="set camera position x $x y $y z $z"
+    //% blockId=arcade3d_camera_position
+    //% group="Camera"
+    export function setCameraPosition(x: number, y: number, z: number) {
+        changed = true
+        cameraX = x
+        cameraY = y
+        cameraZ = z
+    }
+
+    //% block="set camera rotation yaw $yaw pitch $pitch"
+    //% blockId=arcade3d_camera_rotation
+    //% group="Camera"
+    export function setCameraRotation(yaw: number, pitch: number) {
+        changed = true
+        cameraYaw = yaw
+        cameraPitch = clamp(pitch, -1.4, 1.4)
+    }
+
+    //% block="move camera forward $forward sideways $sideways vertical $vertical"
+    //% blockId=arcade3d_camera_move
+    //% group="Camera"
+    export function moveCamera(
+        forward: number,
+        sideways: number,
+        vertical: number
+    ) {
+        changed = true
+        cameraX += Math.sin(cameraYaw) * forward +
+            Math.cos(cameraYaw) * sideways
+
+        cameraZ += Math.cos(cameraYaw) * forward -
+            Math.sin(cameraYaw) * sideways
+
+        cameraY += vertical
+    }
+
+    //% block="set field of view to $value"
+    //% blockId=arcade3d_field_of_view
+    //% group="Camera"
+    export function setFieldOfView(value: number) {
+        changed = true
+        fieldOfView = clamp(value, 0.3, 2)
+    }
+
+    // ==================================================
+    // DEPTH BUFFER
+    // ==================================================
+
+    function clearDepthBuffer() {
+        if (depthBuffer.length == 0) {
+            for (let i = 0; i < SCREEN_W * SCREEN_H; i++) depthBuffer.push(0)
+        } else {
+            for (let i = 0; i < depthBuffer.length; i++) depthBuffer[i] = 0
+        }
+    }
+
+    // ==================================================
+    // TRIANGLE RASTERIZER
+    // ==================================================
+
+    function edgeFunction(
+        ax: number, ay: number,
+        bx: number, by: number,
+        px: number, py: number
+    ): number {
+        return (px - ax) * (by - ay) -
+            (py - ay) * (bx - ax)
+    }
+
+    function intersect(a: Point, b: Point): Point {
+        let t = (NEAR_PLANE - a.z) / (b.z - a.z)
+        return { u: a.u + (b.u - a.u) * t, v: a.v + (b.v - a.v) * t, x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: NEAR_PLANE }
+    }
+
+    // Clip only triangles straddling the near plane.
+    function drawTriangle(a: Point, b: Point, c: Point, color: number) {
+        if (a.z >= NEAR_PLANE && b.z >= NEAR_PLANE && c.z >= NEAR_PLANE) {
+            raster(a, b, c, color)
+            return
+        }
+        if (a.z < NEAR_PLANE && b.z < NEAR_PLANE && c.z < NEAR_PLANE) return
+        let poly: Point[] = []
+        let prev = c
+        for (let next of [a, b, c]) {
+            if ((prev.z >= NEAR_PLANE) != (next.z >= NEAR_PLANE)) poly.push(intersect(prev, next))
+            if (next.z >= NEAR_PLANE) poly.push(next)
+            prev = next
+        }
+        for (let i = 2; i < poly.length; i++) raster(poly[0], poly[i - 1], poly[i], color)
+    }
+
+    function raster(a: Point, b: Point, c: Point, color: number) {
+        let p1 = projectPoint(a)
+        let p2 = projectPoint(b)
+        let p3 = projectPoint(c)
+
+        let minX = Math.max(0, Math.floor(Math.min(p1.x, Math.min(p2.x, p3.x))))
+        let maxX = Math.min(SCREEN_W - 1, Math.ceil(Math.max(p1.x, Math.max(p2.x, p3.x))))
+        let minY = Math.max(0, Math.floor(Math.min(p1.y, Math.min(p2.y, p3.y))))
+        let maxY = Math.min(SCREEN_H - 1, Math.ceil(Math.max(p1.y, Math.max(p2.y, p3.y))))
+        if (minX > maxX || minY > maxY) return
+
+        let area = edgeFunction(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y)
+        if (Math.abs(area) < 0.001) return
+        let inv = 1 / area
+
+        // Barycentric weights change by a constant per pixel step, so
+        // compute them once per row and add these steps along the row.
+        let w1dx = (p3.y - p2.y) * inv, w1dy = (p2.x - p3.x) * inv
+        let w2dx = (p1.y - p3.y) * inv, w2dy = (p3.x - p1.x) * inv
+        let w1row = edgeFunction(p2.x, p2.y, p3.x, p3.y, minX + 0.5, minY + 0.5) * inv
+        let w2row = edgeFunction(p3.x, p3.y, p1.x, p1.y, minX + 0.5, minY + 0.5) * inv
+        let iz1 = 1 / p1.z, iz2 = 1 / p2.z, iz3 = 1 / p3.z
+
+        let solid = activeTexture == TextureStyle.Solid && !activeTile
+        let mix = solid ? shadeMix : 0
+        let alt = shadeAlt
+        let dark = solid ? 0 : artMix
+        let wrote = false
+
+        for (let y = minY; y <= maxY; y++) {
+            let w1 = w1row
+            let w2 = w2row
+            let index = y * SCREEN_W + minX
+            let row = (y & 3) << 2
+            for (let x = minX; x <= maxX; x++) {
+                let w3 = 1 - w1 - w2
+                if (w1 >= 0 && w2 >= 0 && w3 >= 0) {
+                    let z = w1 * iz1 + w2 * iz2 + w3 * iz3
+                    if (z > 0 && z > depthBuffer[index]) {
+                        depthBuffer[index] = z
+                        let col = color
+                        if (!solid) {
+                            col = texturePixel(color,
+                                (w1 * p1.u + w2 * p2.u + w3 * p3.u) / z,
+                                (w1 * p1.v + w2 * p2.v + w3 * p3.v) / z)
+                            if (dark > 0 && BAYER[row + (x & 3)] < dark) col = artShadow
+                        } else if (mix > 0 && BAYER[row + (x & 3)] < mix) {
+                            col = alt
+                        }
+                        framebuffer.setPixel(x, y, col)
+                        wrote = true
+                    }
+                }
+                w1 += w1dx
+                w2 += w2dx
+                index++
+            }
+            w1row += w1dy
+            w2row += w2dy
+        }
+
+        if (wrote) {
+            if (minX < boundMinX) boundMinX = minX
+            if (minY < boundMinY) boundMinY = minY
+            if (maxX > boundMaxX) boundMaxX = maxX
+            if (maxY > boundMaxY) boundMaxY = maxY
+        }
+    }
+
+    // ==================================================
+    // QUAD DRAWING
+    // ==================================================
+
+    function drawWorldQuad(
+        x1: number, y1: number, z1: number,
+        x2: number, y2: number, z2: number,
+        x3: number, y3: number, z3: number,
+        x4: number, y4: number, z4: number,
+        color: number
+    ) {
+        let a = transformPoint(x1, y1, z1)
+        let b = transformPoint(x2, y2, z2)
+        let c = transformPoint(x3, y3, z3)
+        let d = transformPoint(x4, y4, z4)
+
+        drawTriangle(a, b, c, color)
+        drawTriangle(a, c, d, color)
+    }
+
+    // ==================================================
+    // LIGHTING AND SHADOWS
+    // ==================================================
+
+    function isVoxelShadowed(
+        x: number,
+        y: number,
+        z: number
+    ): boolean {
+        if (!shadowsEnabled) {
+            return false
+        }
+
+        // Step away from the surface in the direction of the sun.
+        for (let step = 1; step <= 8; step++) {
+            let distance = step * 0.5
+
+            let sx = Math.floor(x + sunX * distance)
+            let sy = Math.floor(y + sunY * distance)
+            let sz = Math.floor(z + sunZ * distance)
+
+            if (readBlock(sx, sy, sz) != AIR) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    function shadeMaterial(
+        material: number,
+        face: number,
+        x: number,
+        y: number,
+        z: number
+    ): number {
+        let nx = 0
+        let ny = 0
+        let nz = 0
+
+        // Face IDs:
+        // 0 = +X, 1 = -X, 2 = +Y,
+        // 3 = -Y, 4 = +Z, 5 = -Z
+
+        if (face == 0) nx = 1
+        else if (face == 1) nx = -1
+        else if (face == 2) ny = 1
+        else if (face == 3) ny = -1
+        else if (face == 4) nz = 1
+        else nz = -1
+
+        let dot = nx * sunX + ny * sunY + nz * sunZ
+        let direct = Math.max(0, dot)
+
+        let brightness = ambientLight +
+            direct * directionalStrength
+
+        if (direct > 0 && isVoxelShadowed(x, y, z)) {
+            brightness = ambientLight
+        }
+
+        brightness = clamp(brightness, 0.1, 1)
+        shadeMix = 0
+        artMix = materialArtShade[slot(material)] ? clamp((0.85 - brightness) / 0.5, 0, 1) * 0.35 : 0
+
+        let ramp = materialRamps[slot(material)]
+        if (ramp && ramp.length > 0) {
+            let last = ramp.length - 1
+            if (!ditherOn || last == 0) {
+                // same brightness steps as the classic shading
+                let level = brightness >= 0.8 ? 0 : (brightness >= 0.55 ? 1 : (brightness >= 0.3 ? 2 : 3))
+                return ramp[Math.min(level, last)]
+            }
+            // smooth: faces at 85% brightness or more use the first colour,
+            // 35% or less the last one, and in between they are dithered
+            // between two neighbouring colours of the ramp
+            let pos = clamp((0.85 - brightness) / 0.5, 0, 1) * last
+            let low = Math.min(Math.floor(pos), last - 1)
+            shadeMix = pos - low
+            shadeAlt = ramp[low + 1]
+            if (shadeMix >= 0.94) { shadeMix = 0; return shadeAlt }
+            if (shadeMix <= 0.06) shadeMix = 0
+            return ramp[low]
+        }
+
+        let base = getMaterialColor(material)
+
+        if (brightness >= 0.8) {
+            return base
+        }
+
+        if (brightness >= 0.55) {
+            return Math.max(1, base - 1)
+        }
+
+        if (brightness >= 0.3) {
+            return Math.max(1, base - 2)
+        }
+
+        return Math.max(1, base - 3)
+    }
+
+    //% block="set ambient light to $value"
+    //% blockId=arcade3d_set_ambient
+    //% group="Lighting"
+    export function setAmbientLight(value: number) {
+        changed = true
+        ambientLight = clamp(value, 0, 1)
+    }
+
+    //% block="set directional light strength to $value"
+    //% blockId=arcade3d_set_directional_strength
+    //% group="Lighting"
+    export function setDirectionalLightStrength(value: number) {
+        changed = true
+        directionalStrength = clamp(value, 0, 1)
+    }
+
+    //% block="set sun direction x $x y $y z $z"
+    //% blockId=arcade3d_set_sun_direction
+    //% group="Lighting"
+    export function setSunDirection(
+        x: number,
+        y: number,
+        z: number
+    ) {
+        changed = true
+        let length = Math.sqrt(x * x + y * y + z * z)
+
+        if (length > 0) {
+            sunX = x / length
+            sunY = y / length
+            sunZ = z / length
+        }
+    }
+
+    //% block="enable voxel shadows $enabled"
+    //% blockId=arcade3d_set_shadows
+    //% group="Lighting"
+    export function setShadows(enabled: boolean) {
+        changed = true
+        shadowsEnabled = enabled
+    }
+
+    // ==================================================
+    // GREEDY MESHING HELPERS
+    // ==================================================
+
+    // For each axis:
+    // X faces use U=Y and V=Z.
+    // Y faces use U=Z and V=X.
+    // Z faces use U=X and V=Y.
+
+    function readAxisBlock(
+        axis: number,
+        axisPosition: number,
+        u: number,
+        v: number
+    ): number {
+        if (axis == 0) {
+            return readBlock(axisPosition, u, v)
+        }
+
+        if (axis == 1) {
+            return readBlock(v, axisPosition, u)
+        }
+
+        return readBlock(u, v, axisPosition)
+    }
+
+    // Read a block, straight from the chunk's array when it is inside it.
+    function readNear(p: Chunk, x: number, y: number, z: number): number {
+        let lx = x - p.x, ly = y - p.y, lz = z - p.z
+        if (lx >= 0 && lx < 8 && ly >= 0 && ly < 8 && lz >= 0 && lz < 8)
+            return p.cells[lx + 8 * ly + 64 * lz]
+        return readBlock(x, y, z)
+    }
+
+    function readAxisNear(p: Chunk, axis: number, axisPosition: number, u: number, v: number): number {
+        if (axis == 0) return readNear(p, axisPosition, u, v)
+        if (axis == 1) return readNear(p, v, axisPosition, u)
+        return readNear(p, u, v, axisPosition)
+    }
+
+    function getFaceMaterial(
+        p: Chunk,
+        axis: number,
+        sign: number,
+        slice: number,
+        u: number,
+        v: number
+    ): number {
+        let voxelPosition = sign > 0 ? slice - 1 : slice
+        let neighborPosition = sign > 0 ? slice : slice - 1
+        let material = readAxisNear(p, axis, voxelPosition, u, v)
+        if (material == AIR) return AIR
+        if (readAxisNear(p, axis, neighborPosition, u, v) != AIR) return AIR
+        return material
+    }
+
+    let maskBuffer: number[] = []
+    for (let i = 0; i < 64; i++) maskBuffer.push(0)
+
+    function drawGreedyRectangle(
+        axis: number,
+        sign: number,
+        plane: number,
+        u: number,
+        v: number,
+        width: number,
+        height: number,
+        material: number
+    ) {
+        let x1 = 0
+        let y1 = 0
+        let z1 = 0
+
+        let x2 = 0
+        let y2 = 0
+        let z2 = 0
+
+        let x3 = 0
+        let y3 = 0
+        let z3 = 0
+
+        let x4 = 0
+        let y4 = 0
+        let z4 = 0
+
+        if (axis == 0) {
+            x1 = plane
+            y1 = u
+            z1 = v
+
+            x2 = plane
+            y2 = u + width
+            z2 = v
+
+            x3 = plane
+            y3 = u + width
+            z3 = v + height
+
+            x4 = plane
+            y4 = u
+            z4 = v + height
+        } else if (axis == 1) {
+            x1 = v
+            y1 = plane
+            z1 = u
+
+            x2 = v
+            y2 = plane
+            z2 = u + width
+
+            x3 = v + height
+            y3 = plane
+            z3 = u + width
+
+            x4 = v + height
+            y4 = plane
+            z4 = u
+        } else {
+            x1 = u
+            y1 = v
+            z1 = plane
+
+            x2 = u + width
+            y2 = v
+            z2 = plane
+
+            x3 = u + width
+            y3 = v + height
+            z3 = plane
+
+            x4 = u
+            y4 = v + height
+            z4 = plane
+        }
+
+        let face = 0
+
+        if (axis == 0 && sign > 0) face = 0
+        else if (axis == 0) face = 1
+        else if (axis == 1 && sign > 0) face = 2
+        else if (axis == 1) face = 3
+        else if (axis == 2 && sign > 0) face = 4
+        else face = 5
+
+        let centerX = (x1 + x2 + x3 + x4) / 4
+        let centerY = (y1 + y2 + y3 + y4) / 4
+        let centerZ = (z1 + z2 + z3 + z4) / 4
+
+        let color = shadeMaterial(
+            material,
+            face,
+            centerX,
+            centerY,
+            centerZ
+        )
+
+        faceAxis = axis
+        activeTile = tiles[slot(material)]
+        activeTexture = materialTextures[slot(material)]
+
+        if (activeTexture == undefined) {
+            activeTexture = TextureStyle.Solid
+        }
+
+        activeTextureScale = materialScales[slot(material)]
+
+        if (activeTextureScale == undefined) {
+            activeTextureScale = 4
+        }
+
+        drawWorldQuad(
+            x1, y1, z1,
+            x2, y2, z2,
+            x3, y3, z3,
+            x4, y4, z4,
+            color
+        )
+    }
+
+    // ==================================================
+    // GREEDY MESHING
+    // ==================================================
+
+    function renderGreedyDirection(
+        p: Chunk,
+        out: number[],
+        axis: number,
+        sign: number,
+        minX: number, maxX: number,
+        minY: number, maxY: number,
+        minZ: number, maxZ: number
+    ) {
+        let sliceMin = minX
+        let sliceMax = maxX
+        let uMin = minY
+        let uMax = maxY
+        let vMin = minZ
+        let vMax = maxZ
+
+        if (axis == 1) {
+            sliceMin = minY
+            sliceMax = maxY
+            uMin = minZ
+            uMax = maxZ
+            vMin = minX
+            vMax = maxX
+        } else if (axis == 2) {
+            sliceMin = minZ
+            sliceMax = maxZ
+            uMin = minX
+            uMax = maxX
+            vMin = minY
+            vMax = maxY
+        }
+
+        let uCount = uMax - uMin + 1
+        let vCount = vMax - vMin + 1
+
+        // The final slice exposes the positive outer boundary.
+        for (
+            let slice = sliceMin + (sign > 0 ? 1 : 0);
+            slice <= sliceMax + (sign > 0 ? 1 : 0);
+            slice++
+        ) {
+            let mask = maskBuffer
+            let any = false
+
+            // Build the face mask for this slice.
+            for (let v = 0; v < vCount; v++) {
+                for (let u = 0; u < uCount; u++) {
+                    let material = getFaceMaterial(p, axis, sign, slice, u + uMin, v + vMin)
+                    mask[v * uCount + u] = material
+                    if (material != AIR) any = true
+                }
+            }
+            if (!any) continue
+
+            // Merge equal neighboring material faces.
+            for (let v = 0; v < vCount; v++) {
+                for (let u = 0; u < uCount; u++) {
+                    let index = v * uCount + u
+                    let material = mask[index]
+
+                    if (material == AIR) {
+                        continue
+                    }
+
+                    let rectangleWidth = 1
+
+                    while (
+                        u + rectangleWidth < uCount &&
+                        mask[index + rectangleWidth] == material
+                    ) {
+                        rectangleWidth++
+                    }
+
+                    let rectangleHeight = 1
+                    let canGrow = true
+
+                    while (
+                        v + rectangleHeight < vCount &&
+                        canGrow
+                    ) {
+                        for (
+                            let checkU = 0;
+                            checkU < rectangleWidth;
+                            checkU++
+                        ) {
+                            let checkIndex =
+                                (v + rectangleHeight) * uCount +
+                                u + checkU
+
+                            if (mask[checkIndex] != material) {
+                                canGrow = false
+                            }
+                        }
+
+                        if (canGrow) {
+                            rectangleHeight++
+                        }
+                    }
+
+                    // Mark merged mask cells as empty.
+                    for (
+                        let clearV = 0;
+                        clearV < rectangleHeight;
+                        clearV++
+                    ) {
+                        for (
+                            let clearU = 0;
+                            clearU < rectangleWidth;
+                            clearU++
+                        ) {
+                            let clearIndex =
+                                (v + clearV) * uCount +
+                                u + clearU
+
+                            mask[clearIndex] = AIR
+                        }
+                    }
+
+                    out.push(axis)
+                    out.push(sign)
+                    out.push(slice)
+                    out.push(u + uMin)
+                    out.push(v + vMin)
+                    out.push(rectangleWidth)
+                    out.push(rectangleHeight)
+                    out.push(material)
+                }
+            }
+        }
+    }
+
+    function renderGreedyWorld() {
+        // only chunks whose blocks changed get a new mesh
+        for (let p of chunks) {
+            if (!p.dirty) continue
+            p.mesh = []
+            for (let axis = 0; axis < 3; axis++)
+                for (let sign = -1; sign <= 1; sign += 2)
+                    renderGreedyDirection(p, p.mesh, axis, sign, p.x, p.x + 7, p.y, p.y + 7, p.z, p.z + 7)
+            p.dirty = false
+        }
+        dirty = false
+        for (let p of chunks) {
+            let m = p.mesh
+            for (let i = 0; i < m.length; i += 8) {
+                let axis = m[i]
+                let eye = axis == 0 ? cameraX : (axis == 1 ? cameraY : cameraZ)
+                if ((eye - m[i + 2]) * m[i + 1] <= 0) continue
+                drawGreedyRectangle(axis, m[i + 1], m[i + 2], m[i + 3], m[i + 4], m[i + 5], m[i + 6], m[i + 7])
+            }
+        }
+    }
+
+    //% block="change rendering to $newMode"
+    //% blockId=arcade3d_change_rendering
+    //% group="Rendering"
+    //% weight=120
+    export function changeRendering(newMode: RenderMode) {
+        if (newMode == RenderMode.ThreeD) start()
+        else stop()
+    }
+
+    //% block="get rendering mode"
+    //% blockId=arcade3d_get_rendering_mode
+    //% group="Rendering"
+    export function getRenderingMode(): RenderMode {
+        return mode
+    }
+
+    //% block="render 3D world"
+    //% blockId=arcade3d_render
+    //% group="Rendering"
+    export function render() {
+        if (!running || mode != RenderMode.ThreeD) {
+            return
+        }
+
+        changed = false
+        framebuffer.fill(0)
+        clearDepthBuffer()
+        boundMinX = SCREEN_W
+        boundMinY = SCREEN_H
+        boundMaxX = -1
+        boundMaxY = -1
+        renderGreedyWorld()
+        renderBodies()
+
+        scene.setBackgroundImage(framebuffer)
+    }
+
+    // ==================================================
+    // ENGINE CONTROLS
+    // ==================================================
+
+    //% block="start 3D engine"
+    //% blockId=arcade3d_start
+    //% group="Engine"
+    export function start() {
+        if (!running) previous = scene.backgroundImage()
+        mode = RenderMode.ThreeD
+        lastTick = game.runtime()
+        running = true
+
+        if (!updateInstalled) {
+            updateInstalled = true
+
+            game.onUpdateInterval(50, function () {
+                if (running && tmSync) syncStep()
+                if (running) tickPhysics()
+                if (changed && running && mode == RenderMode.ThreeD) {
+                    render()
+                }
+            })
+        }
+
+        render()
+    }
+
+    //% block="stop 3D engine"
+    //% blockId=arcade3d_stop
+    //% group="Engine"
+    export function stop() {
+        if (running && previous) scene.setBackgroundImage(previous)
+        previous = null
+        mode = RenderMode.TwoD
+        running = false
+    }
+
+    //% block="is 3D engine running"
+    //% blockId=arcade3d_is_running
+    //% group="Engine"
+    export function isRunning(): boolean {
+        return running
+    }
+
+    // ==================================================
+    // TILEMAP BUILDING
+    // ==================================================
+    // Tilemap column -> world x, row -> world z (flipped so the 3D world
+    // is not a mirror image of the 2D map: row 0, the top of the map, is
+    // the far end), tile height -> world y.
+
+    let tmImages: Image[] = []       // tile images that have a block
+    let tmMaterials: number[] = []
+    let tmHeights: number[] = []
+    let tmNextArt = 200              // material ids handed out for tile art
+    let tmWallMaterial = STONE
+    let tmWallHeight = 2
+    let tmFloor = AIR
+    let tmBaseY = 0
+    let tmSync = false
+    // what is built right now, per tilemap cell
+    let tmData: any = null           // the tilemap data it was built from
+    let tmCols = 0
+    let tmRows = 0
+    let tmBuiltIndex: number[] = []
+    let tmBuiltWall: boolean[] = []
+    let tmBuiltHeight: number[] = []
+    let tmBuiltFloor: boolean[] = []
+    let tmIndexCache: number[] = []  // tileset index -> mapping (-1 none, -2 unknown)
+
+    function sameImage(a: Image, b: Image): boolean {
+        if (a == b) return true
+        if (!a || !b || a.width != b.width || a.height != b.height) return false
+        return a.equals(b)
+    }
+
+    function mapTile(tile: Image, material: number, height: number) {
+        for (let i = 0; i < tmImages.length; i++) {
+            if (sameImage(tmImages[i], tile)) {
+                tmMaterials[i] = material
+                tmHeights[i] = height
+                tmIndexCache = []
+                return
+            }
+        }
+        tmImages.push(tile)
+        tmMaterials.push(material)
+        tmHeights.push(height)
+        tmIndexCache = []
+    }
+
+    /**
+     * Tiles like this one become a column of blocks: material and height
+     * in blocks. Height 0 makes a flat floor block of that material.
+     */
+    //% block="tile $tile builds material $material height $height"
+    //% blockId=arcade3d_tile_material group="Tilemap" weight=100
+    //% tile.shadow=tileset_tile_picker tile.decompileIndirectFixedInstances=true
+    //% height.defl=1
+    export function setTileBlock(tile: Image, material: number, height: number) {
+        mapTile(tile, Math.max(0, Math.floor(material)), clamp(Math.floor(height), 0, 64))
+    }
+
+    /**
+     * Tiles like this one become a column of blocks textured with the
+     * tile's own pixel art, shaded so they still look 3D. Height 0 makes
+     * a flat floor block showing the art.
+     */
+    //% block="tile $tile builds block with its own art height $height"
+    //% blockId=arcade3d_tile_art group="Tilemap" weight=99
+    //% tile.shadow=tileset_tile_picker tile.decompileIndirectFixedInstances=true
+    //% height.defl=1
+    export function setTileArtBlock(tile: Image, height: number) {
+        let material = 0
+        for (let i = 0; i < tmImages.length; i++)
+            if (sameImage(tmImages[i], tile) && tmMaterials[i] >= 200) material = tmMaterials[i]
+        if (!material) material = tmNextArt++
+        setTextureImage(material, tile)
+        // pixels that are transparent in the tile art show this colour
+        setMaterialColor(material, 15)
+        materialArtShade[slot(material)] = true
+        mapTile(tile, material, clamp(Math.floor(height), 0, 64))
+    }
+
+    /** Wall tiles that have no block of their own use this material and height. */
+    //% block="walls without a block: material $material height $height"
+    //% blockId=arcade3d_tile_walls group="Tilemap" weight=90
+    //% material.defl=3 height.defl=2
+    export function setTilemapWalls(material: number, height: number) {
+        tmWallMaterial = Math.max(0, Math.floor(material))
+        tmWallHeight = clamp(Math.floor(height), 0, 64)
+    }
+
+    /** Floor block under tiles that have no flat block of their own (material 0 = no floor). */
+    //% block="tilemap floor material $material"
+    //% blockId=arcade3d_tile_floor group="Tilemap" weight=89
+    export function setTilemapFloor(material: number) {
+        tmFloor = Math.max(0, Math.floor(material))
+    }
+
+    /** Colour used to shade tile-art blocks on faces turned away from the sun. */
+    //% block="tile art shadow colour $color"
+    //% blockId=arcade3d_tile_shadow group="Tilemap" weight=88
+    //% color.defl=15
+    export function setTileArtShadow(color: number) {
+        changed = true
+        artShadow = clamp(Math.floor(color), 1, 15)
+    }
+
+    function currentTilemap(): tiles.TileMap {
+        let tm = game.currentScene().tileMap
+        if (!tm || !tm.data) return null
+        return tm
+    }
+
+    function tileSize(tm: tiles.TileMap): number {
+        return 1 << tm.data.scale
+    }
+
+    // which mapping (index into tmImages) a tileset index uses, or -1
+    function mappingFor(tm: tiles.TileMap, index: number): number {
+        let cached = tmIndexCache[index]
+        if (cached != undefined && cached != -2) return cached
+        let found = -1
+        let img = tm.data.getTileImage(index)
+        if (img) for (let i = 0; i < tmImages.length; i++) {
+            if (sameImage(tmImages[i], img)) { found = i; break }
+        }
+        tmIndexCache[index] = found
+        return found
+    }
+
+    function clearCell(i: number) {
+        let col = i % tmCols, row = Math.idiv(i, tmCols)
+        let x = col, z = tmRows - 1 - row
+        for (let y = 0; y < tmBuiltHeight[i]; y++) writeBlock(x, tmBaseY + y, z, AIR)
+        if (tmBuiltFloor[i]) writeBlock(x, tmBaseY - 1, z, AIR)
+        tmBuiltHeight[i] = 0
+        tmBuiltFloor[i] = false
+    }
+
+    function buildCell(tm: tiles.TileMap, col: number, row: number) {
+        let i = row * tmCols + col
+        clearCell(i)
+        let index = tm.data.getTile(col, row)
+        let wall = tm.isObstacle(col, row)
+        tmBuiltIndex[i] = index
+        tmBuiltWall[i] = wall
+        let material = AIR
+        let height = 0
+        let m = mappingFor(tm, index)
+        if (m >= 0) {
+            material = tmMaterials[m]
+            height = tmHeights[m]
+        } else if (wall) {
+            material = tmWallMaterial
+            height = tmWallHeight
+        }
+        let x = col, z = tmRows - 1 - row
+        // a flat tile (height 0) is a floor block of its own material or
+        // art; other tiles stand on the shared floor, if there is one
+        let floor = m >= 0 && height == 0 ? material : tmFloor
+        if (floor > 0) {
+            writeBlock(x, tmBaseY - 1, z, floor)
+            tmBuiltFloor[i] = true
+        }
+        if (material > 0) {
+            for (let y = 0; y < height; y++) writeBlock(x, tmBaseY + y, z, material)
+            tmBuiltHeight[i] = height
+        }
+    }
+
+    /**
+     * Build the 3D world from the current tilemap. Columns start at the
+     * given height; the floor (if set) goes one block below.
+     */
+    //% block="build 3D world from tilemap || at height $baseY"
+    //% blockId=arcade3d_build_tilemap group="Tilemap" weight=80
+    //% expandableArgumentMode="toggle"
+    export function buildFromTilemap(baseY?: number) {
+        // take down what the last build made
+        for (let i = 0; i < tmCols * tmRows; i++) clearCell(i)
+        tmCols = 0
+        tmRows = 0
+        tmData = null
+        let tm = currentTilemap()
+        if (!tm) return
+        tmBaseY = Math.floor(baseY || 0)
+        tmData = tm.data
+        tmCols = tm.data.width
+        tmRows = tm.data.height
+        tmIndexCache = []
+        tmBuiltIndex = []
+        tmBuiltWall = []
+        tmBuiltHeight = []
+        tmBuiltFloor = []
+        for (let i = 0; i < tmCols * tmRows; i++) {
+            tmBuiltIndex.push(-1)
+            tmBuiltWall.push(false)
+            tmBuiltHeight.push(0)
+            tmBuiltFloor.push(false)
+        }
+        for (let row = 0; row < tmRows; row++)
+            for (let col = 0; col < tmCols; col++) buildCell(tm, col, row)
+        changed = true
+    }
+
+    /**
+     * Keep the 3D world in step with the tilemap: changed tiles (set tile,
+     * set wall) are rebuilt, and a new tilemap is built from scratch.
+     */
+    //% block="auto-update 3D world from tilemap $enabled"
+    //% blockId=arcade3d_sync_tilemap group="Tilemap" weight=79
+    export function syncTilemap(enabled: boolean) {
+        tmSync = enabled
+        if (enabled && !tmData) buildFromTilemap(tmBaseY)
+    }
+
+    /** Rebuild one tile's column, e.g. after changing it. */
+    //% block="update 3D tile at column $col row $row"
+    //% blockId=arcade3d_update_tile group="Tilemap" weight=78
+    export function updateTile(col: number, row: number) {
+        let tm = currentTilemap()
+        if (!tm || tm.data != tmData) return
+        col = Math.floor(col)
+        row = Math.floor(row)
+        if (col < 0 || row < 0 || col >= tmCols || row >= tmRows) return
+        buildCell(tm, col, row)
+    }
+
+    function syncStep() {
+        let tm = currentTilemap()
+        if (!tm) return
+        if (tm.data != tmData) {               // a new level was loaded
+            buildFromTilemap(tmBaseY)
+            return
+        }
+        for (let row = 0; row < tmRows; row++)
+            for (let col = 0; col < tmCols; col++) {
+                let i = row * tmCols + col
+                if (tm.data.getTile(col, row) != tmBuiltIndex[i] || tm.isObstacle(col, row) != tmBuiltWall[i])
+                    buildCell(tm, col, row)
+            }
+    }
+
+    /** World x of a tilemap pixel x position (e.g. a sprite's x). */
+    //% block="3D x of tilemap pixel x $px"
+    //% blockId=arcade3d_tile_world_x group="Tilemap" weight=70
+    export function worldX(px: number): number {
+        let tm = currentTilemap()
+        return tm ? px / tileSize(tm) : px / 16
+    }
+
+    /** World z of a tilemap pixel y position (e.g. a sprite's y). */
+    //% block="3D z of tilemap pixel y $py"
+    //% blockId=arcade3d_tile_world_z group="Tilemap" weight=69
+    export function worldZ(py: number): number {
+        let tm = currentTilemap()
+        let rows = tm ? tm.data.height : tmRows
+        return rows - py / (tm ? tileSize(tm) : 16)
+    }
+
+    /**
+     * Put the camera where a sprite stands in the 3D tilemap world, at
+     * eye height (in blocks above the column base). Set the direction
+     * it looks with "set camera rotation".
+     */
+    //% block="camera follows sprite $sprite eye height $eye"
+    //% blockId=arcade3d_camera_sprite group="Tilemap" weight=68
+    //% sprite.shadow=variables_get sprite.defl=mySprite eye.defl=0.6
+    export function cameraFollowSprite(sprite: Sprite, eye: number) {
+        if (!sprite) return
+        setCameraPosition(worldX(sprite.x), tmBaseY + eye, worldZ(sprite.y))
+    }
+
+    // ==================================================
+    // INFORMATION
+    // ==================================================
+
+    //% block="get voxel count"
+    //% blockId=arcade3d_voxel_count
+    //% group="Information"
+    export function getVoxelCount(): number {
+        return voxelCount
+    }
+
+    //% block="get camera X"
+    //% blockId=arcade3d_camera_x
+    //% group="Information"
+    export function getCameraX(): number {
+        return cameraX
+    }
+
+    //% block="get camera Y"
+    //% blockId=arcade3d_camera_y
+    //% group="Information"
+    export function getCameraY(): number {
+        return cameraY
+    }
+
+    //% block="get camera Z"
+    //% blockId=arcade3d_camera_z
+    //% group="Information"
+    export function getCameraZ(): number {
+        return cameraZ
+    }
+
+    // Initialize built-in material defaults.
+    initializeMaterials()
+}
