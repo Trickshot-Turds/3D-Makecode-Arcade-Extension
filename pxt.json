@@ -3,8 +3,7 @@
     "version": "0.10.0",
     "license": "MIT",
     "dependencies": {
-        "device": "*",
-        "browser-events": "*"
+        "device": "*"
     },
     "files": [
         "main.ts"
