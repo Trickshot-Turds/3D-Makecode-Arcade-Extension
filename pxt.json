@@ -1,10 +1,10 @@
-
 {
     "name": "3darcade",
-    "version": "0.9.1",
+    "version": "0.10.0",
     "license": "MIT",
     "dependencies": {
-        "device": "*"
+        "device": "*",
+        "browser-events": "*"
     },
     "files": [
         "main.ts"
