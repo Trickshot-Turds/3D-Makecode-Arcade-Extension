@@ -2,13 +2,14 @@
  * 3DArcade 0.10.0 - extension source only
  *
  * 0.10.0:
- * - easy.ts: start a 3D game, a player that walks, levels from a picture,
+ * - Easy blocks: start a 3D game, a player that walks, levels from a picture,
  *   and 3D enemies, all with simple blocks
  * - Pick materials from a menu instead of by number
  * - Textures use a material's own shades, if it has them
- * - builder.ts: build levels from big parts with the mouse
+ * - Parts: build with houses, stairs, towers, trees and big blocks
+ * - Tilemaps: a whole level from one tilemap, with parts and enemies on tiles
  * - Renders more than 2 times faster, without holes between blocks
- * - Hooks so that easy.ts can draw things into the 3D world
+ * - The easy blocks can draw things into the 3D world
  *
  * 0.9.1:
  * - Render box: draw only the blocks inside a box, so one world can hold
@@ -1220,7 +1221,7 @@ namespace Arcade3D {
     }
 
     // ==================================================
-    // HOOKS FOR easy.ts (no blocks)
+    // FOR THE EASY BLOCKS (these have no blocks themselves)
     // ==================================================
 
     let painters: (() => void)[] = []
@@ -2345,8 +2346,6 @@ namespace Arcade3D {
         for (let c = 1; c < 16; c++) setMaterialShades(COLOR_MATERIAL + c, [c, c, SHADOW[c], SHADOW[SHADOW[c]]])
     }
 
-    const blockPictures: Image[] = [null, null, null, null, null, null, null, null, null, null, null, null]
-
     // Gives a material a picture, and makes the dark one for the shadow
     function setPicture(material: number, picture: Image) {
         const dark = picture.clone()
@@ -2354,7 +2353,6 @@ namespace Arcade3D {
             for (let y = 0; y < dark.height; y++) dark.setPixel(x, y, SHADOW[picture.getPixel(x, y)])
         }
         setPictures(material, picture, dark)
-        if (material < 12) blockPictures[material] = picture
     }
 
     // Every block has an edge
@@ -2422,6 +2420,7 @@ namespace Arcade3D {
         setFrameTime(0)
         setExactShadows(true)
         clearThings()
+        forgetParts()
         if (!started) {
             started = true
             onPaint(paintThings)
@@ -2490,7 +2489,11 @@ namespace Arcade3D {
     let tilePictures: Image[] = []
     let tileMaterials: number[] = []
 
-    function tileMaterial(picture: Image): number {
+    /** A material that looks like this tile: for parts. */
+    //% block="picture of $picture" blockId=arcade3d_tile_look
+    //% picture.shadow=tileset_tile_picker picture.decompileIndirectFixedInstances=true
+    //% group="World" weight=8
+    export function tileMaterial(picture: Image): number {
         for (let i = 0; i < tilePictures.length; i++) if (tilePictures[i] == picture || tilePictures[i].equals(picture)) return tileMaterials[i]
         const id = 1000 + tilePictures.length
         // see-through pixels show the main color of the picture
@@ -2506,26 +2509,9 @@ namespace Arcade3D {
         return id
     }
 
-    /** The picture of a tile material. */
-    export function materialPicture(material: number): Image {
-        if (material < 12) return blockPictures[material]
-        const i = tileMaterials.indexOf(material)
-        return i < 0 ? null : tilePictures[i]
-    }
-
     /** The color of a color in the shadow. */
     export function darker(color: number): number {
         return SHADOW[color]
-    }
-
-    /** How big the tilemap level is: [x, z] (or null). */
-    export function levelSize(): number[] {
-        return map ? [map.width, map.height] : null
-    }
-
-    /** Materials of all tiles that are in the level (for the builder). */
-    export function levelMaterials(): number[] {
-        return tileMaterials
     }
 
     let map: tiles.TileMapData = null
@@ -2716,6 +2702,17 @@ namespace Arcade3D {
     }
 
     function updatePlayer(dt: number) {
+        // something was built right here, or an elevator comes up
+        if (touchesBlocks(playerX, playerY, playerZ, 0.3, 1.6)) {
+            for (let i = 1; i < 4; i++) {
+                const up = Math.floor(playerY) + i
+                if (touchesBlocks(playerX, up, playerZ, 0.3, 1.6)) continue
+                stepUp += up - playerY
+                playerY = up
+                playerFall = 0
+                break
+            }
+        }
         let walk = 0
         if (playerSpeed > 0) {
             if (controller.left.isPressed()) playerAngle -= 130 * dt
@@ -3552,17 +3549,18 @@ namespace Arcade3D {
 }
 
 /**
- * 3DArcade builder - build levels from big parts, with the mouse
+ * 3DArcade parts - build with big parts instead of little blocks
  *
- *   Arcade3D.startGame(9)
- *   Arcade3D.openBuilder()
+ *   let house = Arcade3D.createPart(Shape3D.House, Block3D.Wood, 7, 4, 7, 10, 0, 6)
+ *   house.paint(Block3D.Brick)
+ *   house.move(0, 0, 3)
  *
- * Mouse: click a part to select it, drag it to move it. Drag next to the
- * parts (or hold the right button) to look around.
- * Keys: W A S D fly, Q and E down and up, 1-9 tools, P play.
+ * or on a tilemap: every tile with a tree on it becomes a tree
+ *
+ *   Arcade3D.putPartOnTiles(assets.tile`tree`, Shape3D.Tree, Block3D.Leaves, 3, 5, 3)
  */
 
-enum Part3D {
+enum Shape3D {
     //% block="block"
     Block,
     //% block="stairs"
@@ -3576,78 +3574,118 @@ enum Part3D {
     //% block="tree"
     Tree,
     //% block="hole"
-    Hole,
-    //% block="player start"
-    Player,
-    //% block="zombie"
-    Zombie,
-    //% block="slime"
-    Slime,
-    //% block="spider"
-    Spider,
-    //% block="ghost"
-    Ghost,
-    //% block="robot"
-    Robot,
-    //% block="giant"
-    Giant,
-    //% block="coin"
-    Coin
+    Hole
 }
 
 namespace Arcade3D {
-    const COIN = img`
-        . . 5 5 5 5 . .
-        . 5 5 5 5 5 5 .
-        5 5 4 5 5 4 5 5
-        5 5 4 5 5 4 5 5
-        5 5 5 5 5 5 5 5
-        5 4 5 5 5 5 4 5
-        . 5 4 4 4 4 5 .
-        . . 5 5 5 5 . .
-    `
-
-    // ==================================================
-    // PARTS
-    // ==================================================
-
-    class Part {
+    /** A big part of the level. You can still change it later. */
+    //% blockNamespace=Arcade3D
+    export class Part3D {
         constructor(
             public shape: number, public material: number,
             public x: number, public y: number, public z: number,
             public w: number, public h: number, public d: number,
-            public turn: number
+            public turned: number
         ) { }
 
-        // Enemies, coins and the player start are no blocks
-        isSpot(): boolean {
-            return this.shape >= Part3D.Player
+        _copy(): Part3D {
+            return new Part3D(this.shape, this.material, this.x, this.y, this.z, this.w, this.h, this.d, this.turned)
         }
 
-        copy(): Part {
-            return new Part(this.shape, this.material, this.x, this.y, this.z, this.w, this.h, this.d, this.turn)
+        // Draws the place where it was, and the place where it is now
+        _update(old: Part3D) {
+            if (parts.indexOf(this) < 0) return
+            refresh(old)
+            refresh(this)
+        }
+
+        /** Moves it by this many blocks: x right, y up, z forward. */
+        //% block="move $this(part) by x $x y $y z $z" blockId=arcade3d_part_move
+        //% inlineInputMode=inline
+        //% group="Parts" weight=90
+        move(x: number, y: number, z: number) {
+            this.place(this.x + x, this.y + y, this.z + z)
+        }
+
+        /** Puts its lowest corner here. */
+        //% block="put $this(part) at x $x y $y z $z" blockId=arcade3d_part_place
+        //% inlineInputMode=inline
+        //% group="Parts" weight=89
+        place(x: number, y: number, z: number) {
+            const old = this._copy()
+            this.x = Math.floor(x)
+            this.y = Math.floor(y)
+            this.z = Math.floor(z)
+            this._update(old)
+        }
+
+        //% block="make $this(part) width $w height $h depth $d" blockId=arcade3d_part_size
+        //% w.defl=4 h.defl=3 d.defl=4
+        //% inlineInputMode=inline
+        //% group="Parts" weight=88
+        resize(w: number, h: number, d: number) {
+            const old = this._copy()
+            this.w = Math.max(1, Math.floor(w))
+            this.h = Math.max(1, Math.floor(h))
+            this.d = Math.max(1, Math.floor(d))
+            this._update(old)
+        }
+
+        /** A quarter turn. Good for stairs and for the doors of houses. */
+        //% block="turn $this(part)" blockId=arcade3d_part_turn
+        //% group="Parts" weight=87
+        turn() {
+            const old = this._copy()
+            this.turned = (this.turned + 1) & 3
+            this.w = old.d
+            this.d = old.w
+            this.x += (old.w - this.w) >> 1
+            this.z += (old.d - this.d) >> 1
+            this._update(old)
+        }
+
+        //% block="paint $this(part) with $material" blockId=arcade3d_part_paint
+        //% material.shadow=arcade3d_material
+        //% group="Parts" weight=86
+        paint(material: number) {
+            this.material = material
+            if (parts.indexOf(this) >= 0) refresh(this)
+        }
+
+        /** Another one that looks the same. */
+        //% block="copy of $this(part) at x $x y $y z $z" blockId=arcade3d_part_copy
+        //% blockSetVariable=part2 inlineInputMode=inline
+        //% group="Parts" weight=85
+        copyTo(x: number, y: number, z: number): Part3D {
+            return createPart(this.shape, this.material, this.w, this.h, this.d, x, y, z, this.turned)
+        }
+
+        /** What was there before comes back. */
+        //% block="remove $this(part)" blockId=arcade3d_part_remove
+        //% group="Parts" weight=84
+        remove() {
+            if (parts.removeElement(this)) refresh(this)
         }
 
         // What is in this cell? -1: not ours, 0: air, or a material
-        at(x: number, y: number, z: number): number {
+        _at(x: number, y: number, z: number): number {
             let a = x - this.x, b = y - this.y, c = z - this.z
             if (a < 0 || b < 0 || c < 0 || a >= this.w || b >= this.h || c >= this.d) return -1
-            if (this.shape == Part3D.Block) return this.material
-            if (this.shape == Part3D.Hole) return 0
-            if (this.isSpot()) return -1
-            if (this.shape == Part3D.Stairs) {
-                const long = (this.turn & 1) ? this.w : this.d
-                let step = (this.turn & 1) ? a : c
-                if (this.turn >= 2) step = long - 1 - step
+            if (this.shape == Shape3D.Block) return this.material
+            if (this.shape == Shape3D.Hole) return 0
+            if (this.shape == Shape3D.Stairs) {
+                const long = (this.turned & 1) ? this.w : this.d
+                let step = (this.turned & 1) ? a : c
+                if (this.turned >= 2) step = long - 1 - step
                 return b < Math.ceil((step + 1) * this.h / long) ? this.material : -1
             }
             // -1 to 1 from one side to the other
             const p = (a + 0.5) * 2 / this.w - 1
             const q = (b + 0.5) * 2 / this.h - 1
             const r = (c + 0.5) * 2 / this.d - 1
-            if (this.shape == Part3D.Ball) return p * p + q * q + r * r <= 1.02 ? this.material : -1
-            if (this.shape == Part3D.Tower) return p * p + r * r <= 1.02 ? this.material : -1
-            if (this.shape == Part3D.Tree) {
+            if (this.shape == Shape3D.Ball) return p * p + q * q + r * r <= 1.02 ? this.material : -1
+            if (this.shape == Shape3D.Tower) return p * p + r * r <= 1.02 ? this.material : -1
+            if (this.shape == Shape3D.Tree) {
                 const trunk = a == (this.w >> 1) && c == (this.d >> 1) && b < this.h - 1
                 if (trunk) return WOOD
                 const crown = Math.max(1, Math.ceil(this.h * 0.6))
@@ -3657,8 +3695,8 @@ namespace Arcade3D {
             // house: walls, a flat roof and a door
             if (b == this.h - 1) return this.material
             if (a > 0 && c > 0 && a < this.w - 1 && c < this.d - 1) return -1
-            const side = (this.turn & 1) ? c - (this.d >> 1) : a - (this.w >> 1)
-            const front = this.turn == 0 ? c == 0 : this.turn == 1 ? a == 0 : this.turn == 2 ? c == this.d - 1 : a == this.w - 1
+            const side = (this.turned & 1) ? c - (this.d >> 1) : a - (this.w >> 1)
+            const front = this.turned == 0 ? c == 0 : this.turned == 1 ? a == 0 : this.turned == 2 ? c == this.d - 1 : a == this.w - 1
             if (front && side == 0 && b < 2) return -1
             // windows
             const along = (a == 0 || a == this.w - 1) ? c : a
@@ -3668,7 +3706,7 @@ namespace Arcade3D {
         }
     }
 
-    let parts: Part[] = []
+    let parts: Part3D[] = []
 
     // The world below the parts, so that it comes back when a part goes away
     class Under {
@@ -3700,11 +3738,10 @@ namespace Arcade3D {
     }
 
     // Puts the right blocks where this part is or was
-    function refresh(p: Part) {
-        if (p.isSpot()) return
-        const near: Part[] = []
+    function refresh(p: Part3D) {
+        const near: Part3D[] = []
         for (const o of parts) {
-            if (!o.isSpot() && o.x < p.x + p.w && p.x < o.x + o.w && o.y < p.y + p.h && p.y < o.y + o.h
+            if (o.x < p.x + p.w && p.x < o.x + o.w && o.y < p.y + p.h && p.y < o.y + o.h
                 && o.z < p.z + p.d && p.z < o.z + o.d) near.push(o)
         }
         for (let x = p.x; x < p.x + p.w; x++) {
@@ -3712,904 +3749,90 @@ namespace Arcade3D {
                 for (let z = p.z; z < p.z + p.d; z++) {
                     let m = -1
                     const below = underAt(x, y, z)
-                    for (let i = near.length - 1; i >= 0 && m < 0; i--) m = near[i].at(x, y, z)
+                    for (let i = near.length - 1; i >= 0 && m < 0; i--) m = near[i]._at(x, y, z)
                     setBlock(x, y, z, m < 0 ? below : m)
                 }
             }
         }
     }
 
-    function spotThing(p: Part, kind: number): Thing3D {
-        const x = p.x + 0.5
-        const z = p.z + 0.5
-        let t: Thing3D = null
-        if (p.shape == Part3D.Coin) t = createPictureThing(COIN, kind, x, p.y + 0.3, z)
-        else if (p.shape == Part3D.Player) {
-            t = createThing(kind, x, p.y, z)
-            t.addBox(9, 0.6, 0.7, 0.35, 0, 0.6, 0)
-            t.addBox(8, 0.5, 0.6, 0.3, 0, 0, 0)
-            t.addBox(13, 0.42, 0.42, 0.42, 0, 1.3, 0)
-            t.addBox(15, 0.08, 0.1, 0.02, -0.1, 1.5, 0.22)
-            t.addBox(15, 0.08, 0.1, 0.02, 0.1, 1.5, 0.22)
-        } else t = createEnemy(p.shape - Part3D.Zombie, kind, x, p.y, z)
-        t.angle = p.turn * 90 + 180
-        return t
+    /** Forgets all parts. (startGame does that.) */
+    export function forgetParts() {
+        parts = []
+        under = []
+        lastUnder = null
     }
 
     /**
      * One big part instead of many little blocks. x, y and z are its lowest
-     * corner. Turn: 0 to 3 quarter turns, for stairs and doors.
+     * corner. Turned: 0 to 3 quarter turns, for stairs and doors.
      */
-    //% block="put $shape of $material width $w height $h depth $d at x $x y $y z $z || turned $turn"
+    //% block="put $shape of $material width $w height $h depth $d at x $x y $y z $z || turned $turned"
     //% blockId=arcade3d_part
     //% material.shadow=arcade3d_material
-    //% w.defl=4 h.defl=3 d.defl=4 turn.defl=0
+    //% w.defl=4 h.defl=3 d.defl=4 turned.defl=0
     //% inlineInputMode=inline
-    //% group="Builder" weight=80
-    export function addPart(shape: Part3D, material: number, w: number, h: number, d: number, x: number, y: number, z: number, turn?: number) {
-        const p = new Part(shape, material, Math.floor(x), Math.floor(y), Math.floor(z),
-            Math.max(1, Math.floor(w)), Math.max(1, Math.floor(h)), Math.max(1, Math.floor(d)), (turn || 0) & 3)
+    //% group="Parts" weight=100
+    export function addPart(shape: Shape3D, material: number, w: number, h: number, d: number, x: number, y: number, z: number, turned?: number) {
+        createPart(shape, material, w, h, d, x, y, z, turned)
+    }
+
+    /** The same, but in a variable, so that you can change it later. */
+    //% block="new part $shape of $material width $w height $h depth $d at x $x y $y z $z || turned $turned"
+    //% blockId=arcade3d_new_part blockSetVariable=part
+    //% material.shadow=arcade3d_material
+    //% w.defl=4 h.defl=3 d.defl=4 turned.defl=0
+    //% inlineInputMode=inline
+    //% group="Parts" weight=99
+    export function createPart(shape: Shape3D, material: number, w: number, h: number, d: number, x: number, y: number, z: number, turned?: number): Part3D {
+        const p = new Part3D(shape, material, Math.floor(x), Math.floor(y), Math.floor(z),
+            Math.max(1, Math.floor(w)), Math.max(1, Math.floor(h)), Math.max(1, Math.floor(d)), (turned || 0) & 3)
         parts.push(p)
         refresh(p)
+        return p
     }
 
     // ==================================================
-    // SAVE
+    // PARTS AND ENEMIES ON A TILEMAP
     // ==================================================
 
-    /** The whole build as one text. Give it to "load build" later. */
-    //% block="build as text" blockId=arcade3d_build_text
-    //% group="Builder" weight=60
-    export function buildText(): string {
-        return parts.map(p => [p.shape, p.material, p.x, p.y, p.z, p.w, p.h, p.d, p.turn].join(",")).join(";")
-    }
-
-    /** Puts all parts of a saved text into the world. */
-    //% block="load build $text" blockId=arcade3d_load_build
-    //% group="Builder" weight=70
-    export function loadBuild(text: string) {
-        const old = parts
-        parts = []
-        for (const p of old) refresh(p)
-        for (const one of text.split(";")) {
-            const n = one.split(",").map(s => parseInt(s))
-            if (n.length != 9 || n.some(v => isNaN(v))) continue
-            const p = new Part(n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8])
-            parts.push(p)
-            refresh(p)
-        }
-    }
-
-    // ==================================================
-    // PLAY
-    // ==================================================
-
-    let playHandlers: (() => void)[] = []
-
-    /** Runs when play is pressed in the builder. */
-    //% block="when play starts in the builder" blockId=arcade3d_on_play
-    //% group="Builder" weight=90
-    export function onPlay(handler: () => void) {
-        playHandlers.push(handler)
-    }
-
-    /**
-     * Puts the player, the enemies and the coins of the build into the game.
-     * The builder does it when you press play.
-     */
-    //% block="start the build: enemies chase with speed $speed" blockId=arcade3d_start_build
-    //% speed.defl=1.5
-    //% group="Builder" weight=65
-    export function startBuild(speed: number) {
-        clearThings()
-        for (const p of parts) {
-            if (!p.isSpot()) continue
-            if (p.shape == Part3D.Player) {
-                placePlayer(p.x + 0.5, p.y, p.z + 0.5)
-                setPlayerAngle(p.turn * 90)
-            } else if (p.shape == Part3D.Coin) spotThing(p, SpriteKind.Food)
-            else spotThing(p, SpriteKind.Enemy).chasePlayer(speed)
-        }
-    }
-
-    // ==================================================
-    // THE BUILDER
-    // ==================================================
-
-    enum Tool {
-        Select, Move, Size, Turn, Paint, Copy, Delete, Add, Undo, Play
-    }
-    const TOOL_NAMES = ["select", "move", "size", "turn", "paint", "copy", "delete", "add", "undo", "play"]
-    const SHAPE_NAMES = ["block", "stairs", "ball", "tower", "house", "tree", "hole", "player", "zombie", "slime", "spider", "ghost", "robot", "giant", "coin"]
-    const SAVE_NAME = "3d-build"
-
-    let ready = false
-    let building = false
-    let tool = Tool.Select
-    let picked: Part = null
-    let floating: Part = null       // hangs on the mouse until it is put down
-    let floatingNew = false
-    let panel = false
-    let material = STONE
-    let page = 0
-    let history: string[] = []
-    let eyeX = 12, eyeY = 12, eyeZ = -7
-    let eyeYaw = 0, eyeTilt = -38   // degrees
-    let mouseX = 80, mouseY = 60
-    let downX = 0, downY = 0
-    let pressed = false
-    let looking = false
-    let grabbed: Part = null        // pressed, but not moved yet
-    let handle = -1                 // 0 -x, 1 +x, 2 -y, 3 +y, 4 -z, 5 +z
-    let handleFrom = 0
-    let handleStart: Part = null
-    let hint = ""
-    let hintUntil = 0
-
-    function say(text: string) {
-        hint = text
-        hintUntil = game.runtime() + 2500
-    }
-
-    /** Are we building right now? */
-    //% block="builder is open" blockId=arcade3d_builder_open
-    //% group="Builder" weight=50
-    export function builderIsOpen(): boolean {
-        return building
-    }
-
-    /**
-     * Build with the mouse, like in big 3D studios. It saves by itself.
-     * Press P to play and P again to go on building.
-     */
-    //% block="open 3D builder" blockId=arcade3d_open_builder
-    //% group="Builder" weight=100
-    export function openBuilder() {
-        if (!ready) {
-            ready = true
-            if (getVoxelCount() == 0) {
-                // something to stand on
-                for (let x = 0; x < 24; x++) for (let z = 0; z < 24; z++) setBlock(x, -1, z, GRASS)
-            }
-            const size = levelSize()
-            if (size) {
-                eyeX = size[0] / 2
-                eyeY = 3 + size[1] * 0.5
-                eyeZ = -1 - size[1] * 0.1
-            }
-            if (parts.length == 0 && settings.exists(SAVE_NAME)) loadBuild(settings.readString(SAVE_NAME))
-            installMouse()
-            installKeys()
-            scene.createRenderable(1000, drawBuilder)
-            game.onUpdate(updateBuilder)
-        }
-        building = true
-        floating = null
-        panel = false
-        freezeGame(true)
-        showCrosshair(false)
-        showSpots()
-        browserEvents.setCursorVisible(true)
-        say("click + to add a part")
-    }
-
-    // The enemies and coins that stand in the world while we build
-    function showSpots() {
-        clearThings()
-        for (const p of parts) if (p.isSpot() && p != floating) spotThing(p, SpriteKind.Food)
-        if (floating && floating.isSpot()) spotThing(floating, SpriteKind.Food)
-        redraw()
-    }
-
-    function play() {
-        dropFloating()
-        building = false
-        save()
-        // so that you can copy it into your code
-        console.log("Arcade3D.loadBuild(\"" + buildText() + "\")")
-        if (!parts.some(p => p.shape == Part3D.Player)) {
-            // no player start: stand on what we look at
-            if (castRay(screenRay(80, 60)) >= 0) {
-                while (getBlock(hitX, hitY, hitZ) != AIR) hitY++
-                placePlayer(hitX + 0.5, hitY, hitZ + 0.5)
-            } else placePlayer(eyeX, Math.max(0, eyeY - 1.4), eyeZ)
-            setPlayerAngle(eyeYaw)
-        }
-        setPlayerTilt(0)
-        startBuild(1.5)
-        controlPlayer(4)
-        showCrosshair(true)
-        freezeGame(false)
-        for (const h of playHandlers) h()
-    }
-
-    function save() {
-        settings.writeString(SAVE_NAME, buildText())
-    }
-
-    // Call it before something changes
-    function remember() {
-        const now = buildText()
-        if (history.length == 0 || history[history.length - 1] != now) history.push(now)
-        if (history.length > 40) history.shift()
-    }
-
-    function undo() {
-        if (floating) {
-            floating = null
-        }
-        if (history.length == 0) {
-            say("nothing to undo")
-            return
-        }
-        picked = null
-        loadBuild(history.pop())
-        showSpots()
-        save()
-    }
-
-    // A part is not in the world while it hangs on the mouse
-    function lift(p: Part) {
-        remember()
-        parts.removeElement(p)
-        refresh(p)
-        floating = p
-        floatingNew = false
-        picked = p
-        showSpots()
-    }
-
-    function dropFloating() {
-        if (!floating) return
-        const p = floating
-        floating = null
-        parts.push(p)
-        refresh(p)
-        picked = p
-        showSpots()
-        save()
-    }
-
-    function removePart(p: Part) {
-        remember()
-        parts.removeElement(p)
-        if (floating == p) floating = null
-        refresh(p)
-        if (picked == p) picked = null
-        showSpots()
-        save()
-    }
-
-    function newPart(shape: number) {
-        const spot = shape >= Part3D.Player
-        const sizes = [[4, 2, 4], [2, 3, 3], [5, 5, 5], [5, 6, 5], [7, 4, 7], [5, 6, 5], [2, 3, 2]]
-        const s = spot ? [1, shape == Part3D.Giant ? 3 : shape == Part3D.Coin ? 1 : 2, 1] : sizes[shape]
-        remember()
-        floating = new Part(shape, shape == Part3D.Tree ? LEAVES : material, 0, 0, 0, s[0], s[1], s[2], 0)
-        floatingNew = true
-        picked = floating
-        panel = false
-        tool = Tool.Select
-        say("click to put it down")
-        hang()
-        showSpots()
-    }
-
-    function copyPart(p: Part) {
-        remember()
-        floating = p.copy()
-        floatingNew = true
-        picked = floating
-        say("click to put it down")
-        hang()
-        showSpots()
-    }
-
-    function turnPart(p: Part) {
-        remember()
-        const q = p.copy()
-        p.turn = (p.turn + 1) & 3
-        if (!p.isSpot()) {
-            p.w = q.d
-            p.d = q.w
-            p.x += (q.w - p.w) >> 1
-            p.z += (q.d - p.d) >> 1
-        }
-        if (p != floating) {
-            refresh(q)
-            refresh(p)
-        }
-        showSpots()
-        save()
-    }
-
-    function paintPart(p: Part) {
-        if (p.isSpot() || p.material == material) return
-        remember()
-        p.material = material
-        if (p != floating) refresh(p)
-        save()
-    }
-
-    // ---------------- what is under the mouse ----------------
-
-    let hitX = 0, hitY = 0, hitZ = 0        // the block
-    let sideX = 0, sideY = 0, sideZ = 0     // to which side it looks
-
-    // Walks along the ray from block to block. Gives the distance, or -1.
-    function castRay(dir: number[]): number {
-        const at = [Math.floor(eyeX), Math.floor(eyeY), Math.floor(eyeZ)]
-        const from = [eyeX, eyeY, eyeZ]
-        const next = [0, 0, 0]
-        const step = [0, 0, 0]
-        const add = [0, 0, 0]
-        for (let k = 0; k < 3; k++) {
-            step[k] = dir[k] > 0 ? 1 : -1
-            add[k] = Math.abs(dir[k]) < 0.0001 ? 100000 : 1 / Math.abs(dir[k])
-            next[k] = (dir[k] > 0 ? at[k] + 1 - from[k] : from[k] - at[k]) * add[k]
-        }
-        for (let i = 0; i < 150; i++) {
-            const k = next[0] < next[1] ? (next[0] < next[2] ? 0 : 2) : (next[1] < next[2] ? 1 : 2)
-            const far = next[k]
-            at[k] += step[k]
-            next[k] += add[k]
-            if (far > 70) return -1
-            if (getBlock(at[0], at[1], at[2]) != AIR) {
-                hitX = at[0]
-                hitY = at[1]
-                hitZ = at[2]
-                sideX = k == 0 ? -step[0] : 0
-                sideY = k == 1 ? -step[1] : 0
-                sideZ = k == 2 ? -step[2] : 0
-                return far
-            }
-        }
-        return -1
-    }
-
-    // How far is the box of a part on this ray? -1: not there
-    function rayToBox(p: Part, dir: number[]): number {
-        let near = 0
-        let far = 1000
-        const from = [eyeX, eyeY, eyeZ]
-        const low = [p.x, p.y, p.z]
-        const size = [p.w, p.h, p.d]
-        for (let k = 0; k < 3; k++) {
-            const d = Math.abs(dir[k]) < 0.0001 ? 0.0001 : dir[k]
-            const a = (low[k] - from[k]) / d
-            const b = (low[k] + size[k] - from[k]) / d
-            near = Math.max(near, Math.min(a, b))
-            far = Math.min(far, Math.max(a, b))
-        }
-        return near <= far ? near : -1
-    }
-
-    function partUnderMouse(): Part {
-        const dir = screenRay(mouseX, mouseY)
-        let best = castRay(dir)
-        let found: Part = null
-        if (best >= 0) {
-            for (const p of parts) if (p.at(hitX, hitY, hitZ) > 0) found = p
-        } else best = 1000
-        for (const p of parts) {
-            if (!p.isSpot() && p.shape != Part3D.Hole) continue
-            const far = rayToBox(p, dir)
-            // holes have nothing to click on, except their inside
-            if (far < 0 || far > best + (p.shape == Part3D.Hole ? 1 : 0)) continue
-            if (p.shape == Part3D.Hole && best < 1000 && found) continue
-            found = p
-            best = Math.min(best, far)
-        }
-        return found
-    }
-
-    // The floating part stands on what is under the mouse
-    function hang() {
-        const p = floating
-        const dir = screenRay(mouseX, mouseY)
-        const far = castRay(dir)
-        if (far < 0) {
-            // nothing there: the height 0, or just in front of us
-            let t = dir[1] < -0.05 ? eyeY / -dir[1] : 12
-            if (t < 0 || t > 40) t = 12
-            p.x = Math.floor(eyeX + dir[0] * t) - (p.w >> 1)
-            p.y = dir[1] < -0.05 ? 0 : Math.floor(eyeY + dir[1] * t)
-            p.z = Math.floor(eyeZ + dir[2] * t) - (p.d >> 1)
-        } else if (p.shape == Part3D.Hole) {
-            // holes go into things
-            p.x = sideX > 0 ? hitX - p.w + 1 : sideX < 0 ? hitX : hitX - (p.w >> 1)
-            p.y = sideY > 0 ? hitY - p.h + 1 : hitY
-            p.z = sideZ > 0 ? hitZ - p.d + 1 : sideZ < 0 ? hitZ : hitZ - (p.d >> 1)
-        } else {
-            p.x = sideX > 0 ? hitX + 1 : sideX < 0 ? hitX - p.w : hitX - (p.w >> 1)
-            p.y = sideY > 0 ? hitY + 1 : sideY < 0 ? hitY - p.h : hitY
-            p.z = sideZ > 0 ? hitZ + 1 : sideZ < 0 ? hitZ - p.d : hitZ - (p.d >> 1)
-        }
-        if (p.isSpot()) showSpots()
-        redraw()
-    }
-
-    // ---------------- handles ----------------
-
-    // The place of a handle: in front of the middle of its side
-    function handlePlace(p: Part, k: number): number[] {
-        const out = [p.x + p.w / 2, p.y + p.h / 2, p.z + p.d / 2]
-        const axis = k >> 1
-        out[axis] += ((k & 1) ? 1 : -1) * ((axis == 0 ? p.w : axis == 1 ? p.h : p.d) / 2 + 0.7)
-        return out
-    }
-
-    function handleUnderMouse(): number {
-        if (!picked || floating || (tool != Tool.Move && (tool != Tool.Size || picked.isSpot()))) return -1
-        let best = 49
-        let found = -1
-        for (let k = 0; k < 6; k++) {
-            const at = handlePlace(picked, k)
-            const s = toScreen(at[0], at[1], at[2])
-            if (!s) continue
-            const d = (s[0] - mouseX) * (s[0] - mouseX) + (s[1] - mouseY) * (s[1] - mouseY)
-            if (d < best) {
-                best = d
-                found = k
-            }
-        }
-        return found
-    }
-
-    // Where on the line of the handle is the mouse?
-    function alongAxis(p: Part, k: number): number {
-        const at = handlePlace(p, k)
-        const dir = screenRay(mouseX, mouseY)
-        const axis = k >> 1
-        const wx = at[0] - eyeX, wy = at[1] - eyeY, wz = at[2] - eyeZ
-        const b = dir[axis]
-        const d = axis == 0 ? wx : axis == 1 ? wy : wz
-        const e = dir[0] * wx + dir[1] * wy + dir[2] * wz
-        const under = 1 - b * b
-        if (under < 0.02) return 0
-        return (b * e - d) / under
-    }
-
-    function dragHandle() {
-        const n = Math.round(alongAxis(handleStart, handle) - handleFrom)
-        const p = floating
-        const s = handleStart
-        const axis = handle >> 1
-        const plus = (handle & 1) == 1
-        let move = n
-        if (tool == Tool.Size) {
-            const old = axis == 0 ? s.w : axis == 1 ? s.h : s.d
-            const size = Math.max(1, Math.min(48, old + (plus ? n : -n)))
-            if (axis == 0) p.w = size
-            else if (axis == 1) p.h = size
-            else p.d = size
-            move = plus ? 0 : old - size
-            say(p.w + " x " + p.h + " x " + p.d)
-        }
-        if (axis == 0) p.x = s.x + move
-        else if (axis == 1) p.y = s.y + move
-        else p.z = s.z + move
-        if (p.isSpot()) showSpots()
-        redraw()
-    }
-
-    // ---------------- mouse and keys ----------------
-
-    function palette(): number[] {
-        const all: number[] = []
-        for (let i = 1; i <= 11; i++) all.push(i)
-        for (let c = 1; c < 16; c++) all.push(colorBlock(c))
-        for (const m of levelMaterials()) all.push(m)
-        return all
-    }
-
-    function useTool(t: number) {
-        if (t == Tool.Add) {
-            dropFloating()
-            panel = !panel
-            return
-        }
-        panel = false
-        if (t == Tool.Undo) undo()
-        else if (t == Tool.Play) play()
-        else if (picked && !floating && (t == Tool.Copy || t == Tool.Delete || t == Tool.Turn)) {
-            // these work right away when something is selected
-            if (t == Tool.Copy) copyPart(picked)
-            else if (t == Tool.Delete) removePart(picked)
-            else turnPart(picked)
-        } else if (t == Tool.Turn && floating) turnPart(floating)
-        else if (t == Tool.Delete && floating) {
-            const old = floating
-            floating = null
-            picked = null
-            if (!floatingNew) removePart(old)
-            showSpots()
-        } else {
-            tool = t
-            if (t >= Tool.Turn) say("click a part to " + TOOL_NAMES[t] + " it")
-        }
-        redraw()
-    }
-
-    function mouseDown() {
-        if (!building) {
-            return
-        }
-        downX = mouseX
-        downY = mouseY
-        if (mouseY < 13) {
-            useTool(Math.min(9, Math.floor(mouseX / 16)))
-            return
-        }
-        if (panel) {
-            const row = Math.floor((mouseY - 17) / 11)
-            const col = mouseX < 80 ? 0 : 1
-            const shape = col * 8 + row
-            panel = false
-            if (row >= 0 && row < 8 && shape < SHAPE_NAMES.length) newPart(shape)
-            return
-        }
-        if (mouseY >= 109) {
-            const all = palette()
-            const pages = Math.ceil(all.length / 13)
-            const n = Math.floor((mouseX - 8) / 11)
-            if (n < 0) page = (page + pages - 1) % pages
-            else if (n > 12) page = (page + 1) % pages
-            else if (page * 13 + n < all.length) {
-                material = all[page * 13 + n]
-                if (picked) paintPart(picked)
-            }
-            return
-        }
-        pressed = true
-        if (floating) {
-            hang()
-            dropFloating()
-            pressed = false
-            return
-        }
-        handle = handleUnderMouse()
-        if (handle >= 0) {
-            handleStart = picked.copy()
-            handleFrom = alongAxis(handleStart, handle)
-            lift(picked)
-            return
-        }
-        const p = partUnderMouse()
-        grabbed = null
-        if (!p) {
-            if (tool != Tool.Paint) picked = null
-            looking = true
-            return
-        }
-        if (tool == Tool.Delete) removePart(p)
-        else if (tool == Tool.Turn) turnPart(p)
-        else if (tool == Tool.Paint) paintPart(p)
-        else if (tool == Tool.Copy) {
-            pressed = false
-            copyPart(p)
-        } else {
-            picked = p
-            grabbed = p
-            say(SHAPE_NAMES[p.shape] + (p.isSpot() ? "" : " " + p.w + " x " + p.h + " x " + p.d))
-        }
-    }
-
-    function mouseMoved(x: number, y: number) {
-        const dx = x - mouseX
-        const dy = y - mouseY
-        mouseX = x
-        mouseY = y
-        if (!building) return
-        if (looking) {
-            eyeYaw -= dx * 0.8
-            eyeTilt = Math.max(-80, Math.min(80, eyeTilt + dy * 0.8))
-            redraw()
-        } else if (handle >= 0 && pressed) dragHandle()
-        else {
-            if (grabbed && pressed && Math.abs(x - downX) + Math.abs(y - downY) > 3) {
-                const p = grabbed
-                grabbed = null
-                lift(p)
-            }
-            if (floating) hang()
-        }
-    }
-
-    function mouseUp() {
-        if (building && (handle >= 0 || (floating && pressed))) dropFloating()
-        pressed = false
-        looking = false
-        grabbed = null
-        handle = -1
-    }
-
-    // Clicks and keys wait here and run one after the other. Otherwise a
-    // "mouse up" can overtake a slow "mouse down".
-    let waiting: (() => void)[] = []
-
-    function installMouse() {
-        browserEvents.onMouseMove((x, y) => waiting.push(() => mouseMoved(x, y)))
-        browserEvents.MouseLeft.addEventListener(browserEvents.MouseButtonEvent.Pressed, (x, y) => {
-            waiting.push(() => {
-                mouseMoved(x, y)
-                mouseDown()
-            })
+    /** Puts a part on every tile like this one. The tile is in its middle. */
+    //% block="on every $tile tile put $shape of $material width $w height $h depth $d || turned $turned"
+    //% blockId=arcade3d_tiles_part
+    //% tile.shadow=tileset_tile_picker tile.decompileIndirectFixedInstances=true
+    //% material.shadow=arcade3d_material
+    //% w.defl=3 h.defl=4 d.defl=3 turned.defl=0
+    //% inlineInputMode=inline
+    //% group="Easy start" weight=94
+    export function putPartOnTiles(tile: Image, shape: Shape3D, material: number, w: number, h: number, d: number, turned?: number) {
+        forEachTile(tile, (x, y, z) => {
+            addPart(shape, material, w, h, d, Math.floor(x) - ((w - 1) >> 1), y, Math.floor(z) - ((d - 1) >> 1), turned)
         })
-        browserEvents.MouseLeft.addEventListener(browserEvents.MouseButtonEvent.Released, () => waiting.push(mouseUp))
-        browserEvents.MouseRight.addEventListener(browserEvents.MouseButtonEvent.Pressed, () => waiting.push(() => {
-            looking = building
-        }))
-        browserEvents.MouseRight.addEventListener(browserEvents.MouseButtonEvent.Released, () => waiting.push(() => {
-            looking = false
-        }))
-        browserEvents.onWheel((dx, dy, dz) => waiting.push(() => {
-            if (!building) return
-            const dir = screenRay(80, 60)
-            const far = dy > 0 ? -1.5 : 1.5
-            eyeX += dir[0] * far
-            eyeY += dir[1] * far
-            eyeZ += dir[2] * far
-            redraw()
-        }))
     }
 
-    function onKey(key: browserEvents.KeyButton, handler: () => void) {
-        key.addEventListener(browserEvents.KeyEvent.Pressed, () => waiting.push(() => {
-            if (building) handler()
-        }))
+    /** Puts an enemy on every tile like this one. With speed 0 it stands still. */
+    //% block="on every $tile tile put enemy $enemy of kind $kind chasing with speed $speed"
+    //% blockId=arcade3d_tiles_enemy
+    //% tile.shadow=tileset_tile_picker tile.decompileIndirectFixedInstances=true
+    //% kind.shadow=spritekind speed.defl=1.5
+    //% inlineInputMode=inline
+    //% group="Easy start" weight=93
+    export function putEnemyOnTiles(tile: Image, enemy: Enemy3D, kind: number, speed: number) {
+        forEachTile(tile, (x, y, z) => {
+            const e = createEnemy(enemy, kind, x, y, z)
+            if (speed > 0) e.chasePlayer(speed)
+        })
     }
 
-    function installKeys() {
-        const numbers = [browserEvents.One, browserEvents.Two, browserEvents.Three, browserEvents.Four, browserEvents.Five,
-        browserEvents.Six, browserEvents.Seven, browserEvents.Eight, browserEvents.Nine]
-        for (let i = 0; i < 9; i++) {
-            const t = i
-            onKey(numbers[i], () => useTool(t))
-        }
-        onKey(browserEvents.R, () => useTool(Tool.Turn))
-        onKey(browserEvents.C, () => useTool(Tool.Copy))
-        onKey(browserEvents.Z, () => useTool(Tool.Undo))
-        onKey(browserEvents.Backspace, () => useTool(Tool.Delete))
-        onKey(browserEvents.Delete, () => useTool(Tool.Delete))
-        browserEvents.P.addEventListener(browserEvents.KeyEvent.Pressed, () => waiting.push(() => {
-            if (building) play()
-            else openBuilder()
-        }))
-    }
-
-    function updateBuilder() {
-        while (waiting.length > 0) waiting.shift()()
-        if (!building) return
-        const dt = Math.min(0.1, game.eventContext().deltaTime)
-        const a = eyeYaw * Math.PI / 180
-        const go = (browserEvents.W.isPressed() ? 1 : 0) - (browserEvents.S.isPressed() ? 1 : 0)
-        const side = (browserEvents.D.isPressed() ? 1 : 0) - (browserEvents.A.isPressed() ? 1 : 0)
-        const up = (browserEvents.E.isPressed() ? 1 : 0) - (browserEvents.Q.isPressed() ? 1 : 0)
-        const turn = (browserEvents.ArrowRight.isPressed() ? 1 : 0) - (browserEvents.ArrowLeft.isPressed() ? 1 : 0)
-        const tilt = (browserEvents.ArrowUp.isPressed() ? 1 : 0) - (browserEvents.ArrowDown.isPressed() ? 1 : 0)
-        const v = 10 * dt
-        eyeX += (Math.sin(a) * go + Math.cos(a) * side) * v
-        eyeZ += (Math.cos(a) * go - Math.sin(a) * side) * v
-        eyeY += up * v
-        eyeYaw += turn * 100 * dt
-        eyeTilt = Math.max(-80, Math.min(80, eyeTilt + tilt * 70 * dt))
-        if (floating && handle < 0 && (go || side || up || turn || tilt)) hang()
-        setCameraPosition(eyeX, eyeY, eyeZ)
-        setCameraRotation(eyeYaw * Math.PI / 180, eyeTilt * Math.PI / 180)
-    }
-
-    // ---------------- drawing ----------------
-
-    const ICONS = [img`
-        . f . . . . . .
-        . f f . . . . .
-        . f 1 f . . . .
-        . f 1 1 f . . .
-        . f 1 1 1 f . .
-        . f 1 f f . . .
-        . . f 1 f . . .
-        . . . f . . . .
-    `, img`
-        . . . f . . . .
-        . . f f f . . .
-        . f . f . f . .
-        f f f f f f f .
-        . f . f . f . .
-        . . f f f . . .
-        . . . f . . . .
-        . . . . . . . .
-    `, img`
-        f f f . . . . .
-        f . . . . . . .
-        f . f f f . . .
-        . . f . f . . .
-        . . f f f . f .
-        . . . . . . f .
-        . . . . f f f .
-        . . . . . . . .
-    `, img`
-        . . f f f . f .
-        . f . . . f f .
-        f . . . f f f .
-        f . . . . . . .
-        f . . . . . f .
-        . f . . . f . .
-        . . f f f . . .
-        . . . . . . . .
-    `, img`
-        . . . . . f f .
-        . . . . f f . .
-        . . . f f . . .
-        . 2 2 f . . . .
-        2 2 2 2 . . . .
-        2 2 2 2 . . . .
-        . 2 2 . . . . .
-        . . . . . . . .
-    `, img`
-        f f f f f . . .
-        f . . . f . . .
-        f . f f f f f .
-        f . f . . . f .
-        f f f . . . f .
-        . . f . . . f .
-        . . f f f f f .
-        . . . . . . . .
-    `, img`
-        2 . . . . . 2 .
-        2 2 . . . 2 2 .
-        . 2 2 . 2 2 . .
-        . . 2 2 2 . . .
-        . 2 2 . 2 2 . .
-        2 2 . . . 2 2 .
-        2 . . . . . 2 .
-        . . . . . . . .
-    `, img`
-        . . . 8 . . . .
-        . . . 8 . . . .
-        . . . 8 . . . .
-        8 8 8 8 8 8 8 .
-        . . . 8 . . . .
-        . . . 8 . . . .
-        . . . 8 . . . .
-        . . . . . . . .
-    `, img`
-        . . f . . . . .
-        . f f . . . . .
-        f f f f f . . .
-        . f f . . f . .
-        . . f . . . f .
-        . . . . . . f .
-        . . . f f f . .
-        . . . . . . . .
-    `, img`
-        . 7 . . . . . .
-        . 7 7 7 . . . .
-        . 7 7 7 7 7 . .
-        . 7 7 7 7 7 7 .
-        . 7 7 7 7 7 . .
-        . 7 7 7 . . . .
-        . 7 . . . . . .
-        . . . . . . . .
-    `]
-    const MATERIAL_COLORS = [0, 7, 14, 13, 5, 4, 6, 8, 2, 9, 1, 11]
-
-    function line3D(screen: Image, p: number[], q: number[], color: number) {
-        const a = toScreen(p[0], p[1], p[2])
-        const b = toScreen(q[0], q[1], q[2])
-        if (!a || !b) return
-        // not too long, when it is right next to the eye
-        if (Math.abs(a[0]) + Math.abs(a[1]) + Math.abs(b[0]) + Math.abs(b[1]) > 4000) return
-        screen.drawLine(a[0], a[1], b[0], b[1], color)
-    }
-
-    function outline(screen: Image, p: Part, color: number) {
-        for (let k = 0; k < 8; k++) {
-            const from = [p.x + ((k & 1) ? p.w : 0), p.y + ((k & 2) ? p.h : 0), p.z + ((k & 4) ? p.d : 0)]
-            if (!(k & 1)) line3D(screen, from, [from[0] + p.w, from[1], from[2]], color)
-            if (!(k & 2)) line3D(screen, from, [from[0], from[1] + p.h, from[2]], color)
-            if (!(k & 4)) line3D(screen, from, [from[0], from[1], from[2] + p.d], color)
-        }
-    }
-
-    function drawBuilder(screen: Image) {
-        if (!building) {
-            if (ready) screen.print("P build", 2, 112, 15, image.font5)
-            return
-        }
-        // (the picture behind may be one frame older than the lines)
-        setCameraPosition(eyeX, eyeY, eyeZ)
-        setCameraRotation(eyeYaw * Math.PI / 180, eyeTilt * Math.PI / 180)
-        if (picked) {
-            outline(screen, picked, floating ? 5 : 1)
-            if ((tool == Tool.Move || tool == Tool.Size) && (!floating || handle >= 0) && !(tool == Tool.Size && picked.isSpot())) {
-                const over = handle >= 0 ? handle : handleUnderMouse()
-                for (let k = 0; k < 6; k++) {
-                    const at = handlePlace(picked, k)
-                    const s = toScreen(at[0], at[1], at[2])
-                    if (!s) continue
-                    const color = k == over ? 5 : k < 2 ? 2 : k < 4 ? 7 : 8
-                    if (tool == Tool.Size) {
-                        screen.fillRect(s[0] - 3, s[1] - 3, 7, 7, 15)
-                        screen.fillRect(s[0] - 2, s[1] - 2, 5, 5, color)
-                    } else {
-                        screen.fillCircle(s[0], s[1], 4, 15)
-                        screen.fillCircle(s[0], s[1], 3, color)
-                    }
-                }
-            }
-        }
-        // tools
-        screen.fillRect(0, 0, 160, 13, 15)
-        for (let i = 0; i < 10; i++) {
-            const on = i == tool || (i == Tool.Add && panel)
-            const over = mouseY < 13 && Math.floor(mouseX / 16) == i
-            screen.fillRect(i * 16 + 1, 1, 14, 11, on ? 5 : over ? 1 : 13)
-            screen.drawTransparentImage(ICONS[i], i * 16 + 5, 3)
-        }
-        // materials
-        screen.fillRect(0, 108, 160, 12, 15)
-        const all = palette()
-        screen.print("<", 1, 110, 1)
-        screen.print(">", 153, 110, 1)
-        for (let i = 0; i < 13; i++) {
-            const m = all[page * 13 + i]
-            if (m == undefined) break
-            if (m == material) screen.fillRect(8 + i * 11, 108, 11, 12, 5)
-            const picture = m < 100 || m >= 1000 ? materialPicture(m) : null
-            if (picture) screen.blit(9 + i * 11, 109, 9, 10, picture, 0, 0, picture.width, picture.height, false, false)
-            else screen.fillRect(9 + i * 11, 109, 9, 10, m > 100 ? m - 100 : MATERIAL_COLORS[m])
-        }
-        if (panel) {
-            screen.fillRect(4, 14, 152, 93, 15)
-            screen.fillRect(5, 15, 150, 91, 1)
-            for (let i = 0; i < SHAPE_NAMES.length; i++) {
-                const x = i < 8 ? 8 : 84
-                const y = 17 + (i & 7) * 11
-                const over = mouseY >= y && mouseY < y + 11 && (mouseX < 80) == (i < 8)
-                if (over) screen.fillRect(x - 2, y - 1, 70, 11, 9)
-                screen.print(SHAPE_NAMES[i], x, y, i < 7 ? 8 : i == 7 ? 6 : i == 14 ? 4 : 2)
-            }
-            return
-        }
-        // what is this?
-        let text = game.runtime() < hintUntil ? hint : ""
-        if (mouseY < 13) {
-            const i = Math.min(9, Math.floor(mouseX / 16))
-            text = TOOL_NAMES[i] + (i < 9 ? " (key " + (i + 1) + ")" : " (key P)")
-        }
-        if (text) {
-            screen.fillRect(0, 98, text.length * 6 + 4, 10, 15)
-            screen.print(text, 2, 99, 1)
-        }
-    }
-
-    // The floating part is not in the world, so it is drawn as boxes
-    onPaint(function () {
-        if (!building || !floating || floating.isSpot()) return
-        const p = floating
-        const color = p.shape == Part3D.Hole ? 12 : p.material > 100 && p.material < 1000 ? p.material - 100 : p.material < 12 ? MATERIAL_COLORS[p.material] : 13
-        if (p.shape == Part3D.Stairs) {
-            const long = (p.turn & 1) ? p.w : p.d
-            for (let i = 0; i < long; i++) {
-                const n = p.turn >= 2 ? long - 1 - i : i
-                const h = Math.ceil((i + 1) * p.h / long)
-                if (p.turn & 1) ghostBox(p.x + n, p.y, p.z, 1, h, p.d, color)
-                else ghostBox(p.x, p.y, p.z + n, p.w, h, 1, color)
-            }
-        } else if (p.shape == Part3D.Tree) {
-            const crown = Math.max(1, Math.ceil(p.h * 0.6))
-            ghostBox(p.x + (p.w >> 1), p.y, p.z + (p.d >> 1), 1, p.h - crown, 1, 14)
-            ghostBox(p.x, p.y + p.h - crown, p.z, p.w, crown, p.d, color)
-        } else ghostBox(p.x, p.y, p.z, p.w, p.h, p.d, color)
-    })
-
-    function ghostBox(x: number, y: number, z: number, w: number, h: number, d: number, color: number) {
-        const a = getCameraX() > x + w / 2 ? x + w : x
-        const b = getCameraY() > y + h / 2 ? y + h : y
-        const c = getCameraZ() > z + d / 2 ? z + d : z
-        paintFace([a, y, z, a, y + h, z, a, y + h, z + d, a, y, z + d], darker(color))
-        paintFace([x, b, z, x + w, b, z, x + w, b, z + d, x, b, z + d], color)
-        paintFace([x, y, c, x + w, y, c, x + w, y + h, c, x, y + h, c], darker(darker(color)) == 15 ? darker(color) : color)
+    /** Puts the player on the first tile like this one. */
+    //% block="put player on $tile tile" blockId=arcade3d_tiles_player
+    //% tile.shadow=tileset_tile_picker tile.decompileIndirectFixedInstances=true
+    //% group="Easy start" weight=92
+    export function putPlayerOnTile(tile: Image) {
+        let done = false
+        forEachTile(tile, (x, y, z) => {
+            if (!done) placePlayer(x, y, z)
+            done = true
+        })
     }
 }
