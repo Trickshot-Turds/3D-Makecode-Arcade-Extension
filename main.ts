@@ -1,5 +1,19 @@
 /**
- * 3DArcade 0.10.0 - extension source only
+ * 3DArcade 0.11.0 - extension source only
+ *
+ * 0.11.0:
+ * - The look: a sky that fades to the horizon, fog, smooth shading and
+ *   outline edges (all on after "start 3D game", each with its own block)
+ * - Any screen size: set 320x240 with userconfig and the 3D world is sharper
+ * - Smooth shapes: ramps, roofs, pyramids, balls, cylinders, cones and
+ *   domes with real slopes and curves, solid to stand on
+ * - Models: group parts and smooth shapes, then move, copy, paint or
+ *   remove them together
+ * - Faster: chunks found through buckets, 1 byte per block, whole-number
+ *   depth, nothing drawn again while nothing moves, view distance
+ * - Fixes: the easy player no longer takes over your own camera; clearing
+ *   the world also forgets parts, shapes and the tilemap build; problems
+ *   are shown in plain words
  *
  * 0.10.0:
  * - Easy blocks: start a 3D game, a player that walks, levels from a picture,
@@ -51,6 +65,7 @@
  */
 
 //% color="#3978B9" weight=100 icon="\uf1b2" block="3DArcade"
+//% groups='["Easy start", "Player", "Enemies and things", "Events", "Build your own", "Parts", "Smooth shapes", "Models", "World", "Look", "Speed and problems", "Camera", "Lighting", "Materials", "Textures", "Rendering", "Tilemap", "Engine", "Physics", "Information"]'
 namespace Arcade3D {
 
     // ==================================================
@@ -65,6 +80,13 @@ namespace Arcade3D {
         ThreeD
     }
 
+    export enum Quality3D {
+        //% block="sharp (every pixel)"
+        Sharp,
+        //% block="fast (2x2 pixels, for consoles)"
+        Fast
+    }
+
     //% block="texture style"
     export enum TextureStyle {
         //% block="solid"
@@ -77,14 +99,23 @@ namespace Arcade3D {
         Dots,
         //% block="grain"
         Grain,
+        //% block="grass"
         Grass,
+        //% block="planks"
         Planks,
+        //% block="brick"
         Brick,
+        //% block="bark"
         Bark,
+        //% block="shingles"
         Shingles,
+        //% block="gravel"
         Gravel,
+        //% block="leaves"
         Leaves,
+        //% block="ripples"
         Ripples,
+        //% block="stone"
         Stone
     }
 
@@ -104,14 +135,19 @@ namespace Arcade3D {
     export const GLASS = 9
     export const SNOW = 10
     export const METAL = 11
+    // Inside a smooth shape: solid (you stand on it, shots stop), but never drawn
+    export const INSIDE = 99
 
     // ==================================================
     // ENGINE SETTINGS
     // ==================================================
 
-    const SCREEN_W = 160
-    const SCREEN_H = 120
-    const FOCAL_LENGTH = 80
+    // The game's own screen: 160x120 normally, or bigger with
+    //   namespace userconfig { export const ARCADE_SCREEN_WIDTH = 320; export const ARCADE_SCREEN_HEIGHT = 240 }
+    let SCREEN_W = screen.width
+    let SCREEN_H = screen.height
+    // grows with the screen, so a bigger screen shows the same view, only sharper
+    let FOCAL_LENGTH = SCREEN_W / 2
     const NEAR_PLANE = 0.2
 
     let mode = RenderMode.TwoD
@@ -124,7 +160,7 @@ namespace Arcade3D {
         x: number
         y: number
         z: number
-        cells: number[]
+        cells: Buffer       // material slot of each block: one byte, not a 4-byte number
         count: number
         mesh: number[]      // cached greedy rectangles, 9 numbers each
         looks: number[]     // the colours of the rectangles, 8 numbers each
@@ -134,13 +170,12 @@ namespace Arcade3D {
             this.x = x
             this.y = y
             this.z = z
-            this.cells = []
             this.count = 0
             this.mesh = []
             this.looks = []
             this.lookVersion = -1
             this.dirty = true
-            for (let i = 0; i < 512; i++) this.cells.push(0)
+            this.cells = control.createBuffer(512)
         }
     }
 
@@ -152,6 +187,10 @@ namespace Arcade3D {
     let tiles: Image[] = []
     let activeTile: Image = null
     let chunks: Chunk[] = []
+    // 256 short lists of chunks, picked by where a chunk is, so that finding
+    // one does not mean searching through every chunk of the world
+    let buckets: Chunk[][] = []
+    for (let i = 0; i < 256; i++) buckets.push([])
     let lastChunk: Chunk = null
     let voxelCount = 0
     let mesh: number[] = []
@@ -241,6 +280,7 @@ namespace Arcade3D {
     let timeScale = 1
 
     /** Pause simulation without stopping rendering or losing velocity. */
+    //% advanced=true
     //% blockId=arcade3d_enable_physics block="enable physics $enabled" group="Physics"
     export function enablePhysics(enabled: boolean) {
         if (enabled == physicsEnabled) return
@@ -249,6 +289,7 @@ namespace Arcade3D {
     }
 
     /** Freeze a cube as a solid obstacle. Resume with its saved velocity. */
+    //% advanced=true
     //% blockId=arcade3d_block_physics block="moving block $id physics $enabled" group="Physics"
     export function setBlockPhysics(id: number, enabled: boolean) {
         let b = findCube(id)
@@ -256,6 +297,7 @@ namespace Arcade3D {
     }
 
     /** Simulation rate from 0 to 2. One is normal speed. */
+    //% advanced=true
     //% blockId=arcade3d_time_scale block="physics time scale $factor" group="Physics"
     //% factor.defl=1
     export function setTimeScale(factor: number) {
@@ -265,6 +307,7 @@ namespace Arcade3D {
         lastTick = game.runtime()
     }
 
+    //% advanced=true
     //% block="clear moving blocks" group="Physics"
     export function clearMovingBlocks() {
         bodies = []
@@ -274,11 +317,13 @@ namespace Arcade3D {
         changed = true
     }
 
+    //% advanced=true
     //% block="vertical gravity $g" group="Physics"
     export function setGravity(g: number) {
         gravityY = g
     }
 
+    //% advanced=true
     //% block="gravity source x $x y $y z $z strength $strength capture radius $radius" group="Physics"
     export function setGravitySource(x: number,y: number,z: number,strength: number,radius: number) {
         sourceX = x
@@ -288,6 +333,7 @@ namespace Arcade3D {
         capture = Math.max(0,radius)
     }
 
+    //% advanced=true
     //% block="block collisions $enabled bounce $bounce friction $grip" group="Physics"
     export function setContacts(enabled: boolean,bounce: number,grip: number) {
         contacts = enabled
@@ -307,6 +353,7 @@ namespace Arcade3D {
         return false
     }
 
+    //% advanced=true
     //% block="moving block material $material center x $x y $y z $z" group="Physics"
     //% material.shadow=arcade3d_material
     export function addMovingBlock(material: number,x: number,y: number,z: number): number {
@@ -319,18 +366,21 @@ namespace Arcade3D {
         return b.id
     }
 
+    //% advanced=true
     //% block="block $id velocity x $x y $y z $z" group="Physics"
     export function setBlockVelocity(id: number,x: number,y: number,z: number) {
         let b = findCube(id)
         if (b) b.v = [x,y,z]
     }
 
+    //% advanced=true
     //% block="moving block $id mass $mass" group="Physics"
     export function setBlockMass(id: number,mass: number) {
         let b = findCube(id)
         if (b) b.mass = Math.max(0.001,mass)
     }
 
+    //% advanced=true
     //% block="block $id impulse x $x y $y z $z" group="Physics"
     export function applyImpulse(id: number,x: number,y: number,z: number) {
         let b = findCube(id)
@@ -341,13 +391,16 @@ namespace Arcade3D {
         }
     }
 
+    //% advanced=true
     //% block="multiply all moving block speeds by $factor" group="Physics"
     export function scaleVelocities(factor: number) {
         for (let b of bodies) if (b.enabled) for (let k = 0; k < 3; k++) b.v[k] *= factor
     }
 
+    //% advanced=true
     //% block="moving block count" group="Physics"
     export function movingCount(): number { return bodies.length }
+    //% advanced=true
     //% block="captured block count" group="Physics"
     export function capturedCount(): number { return absorbed }
 
@@ -357,9 +410,9 @@ namespace Arcade3D {
     }
 
     export function depthAt(x: number,y: number): number {
-        if (x < 0 || y < 0 || x >= SCREEN_W || y >= SCREEN_H || !depthBuffer.length) return 1000000
-        let d = depthBuffer[Math.floor(y)*SCREEN_W+Math.floor(x)]
-        return d > depthBase ? 1/(d-depthBase) : 1000000
+        if (x < 0 || y < 0 || x >= SCREEN_W || y >= SCREEN_H || !depthBuffer) return 1000000
+        let d = depthBuffer.getNumber(NumberFormat.UInt16LE, (Math.idiv(Math.floor(y), px) * RW + Math.idiv(Math.floor(x), px)) << 1)
+        return d > 0 ? DEPTH_SCALE / d : 1000000
     }
 
     // Kick-drift-kick integration with a small softened core.
@@ -509,8 +562,38 @@ namespace Arcade3D {
     }
 
     let framebuffer = image.create(SCREEN_W, SCREEN_H)
-    let depthBuffer: number[] = []
-    let depthBase = 0
+    // How near the drawn surface is at each pixel, as a 16-bit whole number
+    // (bigger is nearer, 0 is nothing). A buffer of whole numbers takes 38 KB
+    // and makes no garbage; a list of decimal numbers took far more on a console.
+    const DEPTH_SCALE = 12000
+    // depth is stepped across a row in 1/64ths, so it stays a whole number
+    const DEPTH_FIX = 64
+    let depthBuffer: Buffer = null
+    // Pixel size: 1 draws every pixel, 2 draws 2x2 pixels (4 times less work)
+    let px = 1
+    let RW = SCREEN_W
+    let RH = SCREEN_H
+    // how far to draw, in blocks (0: everything)
+    let viewFar = 0
+
+    // THE LOOK
+    // outlines: dark lines where faces meet and around everything
+    let outlineOn = false
+    let outlineColor = 15
+    // which face each pixel shows (for the outlines), one byte per pixel
+    let faceIds: Buffer = null
+    let faceId = 1
+    // fog: far things fade into the sky colour
+    let fogOn = false
+    let fogNear = 16
+    let fogFar = 40
+    let fogColor = 1
+    // 0: no fog on this face, 1: fog changes across it (pixel by pixel)
+    let fogMode = 0
+    // sky: a smooth gradient from the top to the horizon
+    let skyOn = false
+    let skyTop = 9
+    let skyLow = 1
 
     // Camera
     let cameraX = 8
@@ -536,16 +619,100 @@ namespace Arcade3D {
     // GENERAL UTILITIES
     // ==================================================
 
+    // ==================================================
+    // PROBLEMS, IN PLAIN WORDS
+    // ==================================================
+
+    let lastProblem = ""
+    let shownProblem = ""
+    let problemsOnScreen = true
+
+    /** Tells about a mistake: in the console, and once on the screen. */
+    export function problem(message: string) {
+        lastProblem = message
+        console.log("3DArcade: " + message)
+        if (problemsOnScreen && message != shownProblem) {
+            shownProblem = message
+            control.runInParallel(function () {
+                game.showLongText("3D problem:\n" + message, DialogLayout.Bottom)
+            })
+        }
+    }
+
+    /** The last mistake the 3D engine noticed, in plain words. Empty if all is fine. */
+    //% block="3D problem message" blockId=arcade3d_problem
+    //% group="Speed and problems" weight=10
+    export function problemMessage(): string {
+        return lastProblem
+    }
+
+    /** Choose whether 3D problems pop up on the screen. They always go to the console. */
+    //% block="show 3D problems on screen $on" blockId=arcade3d_problems_on_screen
+    //% on.shadow=toggleOnOff on.defl=true
+    //% group="Speed and problems" weight=9
+    export function showProblems(on: boolean) {
+        problemsOnScreen = on
+    }
+
+    // ==================================================
+    // SPEED: FOR REAL CONSOLES
+    // ==================================================
+
+    /**
+     * Sharp draws every pixel. Fast draws 2x2 pixels: it looks more blocky,
+     * but it is about 4 times less work, so games stay smooth on a real console.
+     */
+    //% block="3D graphics $quality" blockId=arcade3d_quality
+    //% group="Speed and problems" weight=100
+    export function setGraphics(quality: Quality3D) {
+        let size = quality == Quality3D.Fast ? 2 : 1
+        if (size == px) return
+        px = size
+        RW = Math.idiv(SCREEN_W, px)
+        RH = Math.idiv(SCREEN_H, px)
+        depthBuffer = null
+        framebuffer.fill(0)
+        changed = true
+    }
+
+    /**
+     * Only draw blocks up to this many blocks away. Less is faster.
+     * 0 draws everything. Try 24 on a console.
+     */
+    //% block="3D view distance $blocks blocks" blockId=arcade3d_view_distance
+    //% blocks.defl=24
+    //% group="Speed and problems" weight=95
+    export function setViewDistance(blocks: number) {
+        viewFar = Math.max(0, blocks)
+        changed = true
+    }
+
+    /** How far the 3D world is drawn (0: everything). */
+    export function viewDistance(): number {
+        return viewFar
+    }
+
     function clamp(value: number, low: number, high: number): number {
         return Math.max(low, Math.min(high, value))
     }
 
+    function bucketOf(a: number, b: number, c: number): number {
+        return ((a >> 3) * 31 + (b >> 3) * 17 + (c >> 3) * 7) & 255
+    }
+
+    function resetChunks() {
+        chunks = []
+        for (let i = 0; i < 256; i++) buckets[i] = []
+        lastChunk = null
+    }
+
     function lookup(x: number, y: number, z: number, create: boolean): Chunk {
-        let a = Math.floor(x / 8) * 8
-        let b = Math.floor(y / 8) * 8
-        let c = Math.floor(z / 8) * 8
+        let a = (Math.floor(x) >> 3) << 3
+        let b = (Math.floor(y) >> 3) << 3
+        let c = (Math.floor(z) >> 3) << 3
         if (lastChunk && lastChunk.x == a && lastChunk.y == b && lastChunk.z == c) return lastChunk
-        for (let part of chunks) {
+        let list = buckets[bucketOf(a, b, c)]
+        for (let part of list) {
             if (part.x == a && part.y == b && part.z == c) {
                 lastChunk = part
                 return part
@@ -554,6 +721,7 @@ namespace Arcade3D {
         if (!create) return null
         lastChunk = new Chunk(a, b, c)
         chunks.push(lastChunk)
+        list.push(lastChunk)
         return lastChunk
     }
 
@@ -564,17 +732,22 @@ namespace Arcade3D {
     function readBlock(x: number, y: number, z: number): number {
         let p = lookup(x, y, z, false)
         if (!p) return AIR
-        return p.cells[offset(p, x, y, z)]
+        return ids[p.cells[offset(p, x, y, z)]]
     }
 
     function writeBlock(x: number, y: number, z: number, material: number) {
         let id = Math.max(0, Math.floor(material))
-        let p = lookup(x, y, z, id > 0)
+        let s = slot(id)
+        if (s > 255) {
+            problem("Too many different materials (the most is 255).")
+            return
+        }
+        let p = lookup(x, y, z, s > 0)
         if (!p) return
         let i = offset(p, x, y, z)
-        if (p.cells[i] == id) return
-        let delta = id == 0 ? -1 : (p.cells[i] == 0 ? 1 : 0)
-        p.cells[i] = id
+        if (p.cells[i] == s) return
+        let delta = s == 0 ? -1 : (p.cells[i] == 0 ? 1 : 0)
+        p.cells[i] = s
         voxelCount += delta
         p.count += delta
         p.dirty = true
@@ -582,7 +755,8 @@ namespace Arcade3D {
         let fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z)
         let lx = fx - p.x, ly = fy - p.y, lz = fz - p.z
         if (p.count == 0) {
-            chunks.removeAt(chunks.indexOf(p))
+            chunks.removeElement(p)
+            buckets[bucketOf(p.x, p.y, p.z)].removeElement(p)
             lastChunk = null
         }
         if (lx == 0) touchChunk(fx - 1, fy, fz)
@@ -601,14 +775,25 @@ namespace Arcade3D {
         changed = true
     }
 
-    //% block="create 3D world"
+    //% block="empty 3D world"
     //% blockId=arcade3d_create_world
     //% group="World"
     export function createWorld() {
+        emptyWorld()
+    }
+
+    // The blocks go, and so does everything that remembers them: parts,
+    // the tilemap build and the highest block (used by shadows).
+    function emptyWorld() {
         clearMovingBlocks()
-        chunks = []
-        lastChunk = null
+        resetChunks()
         voxelCount = 0
+        worldTop = -100000
+        tmCols = 0
+        tmRows = 0
+        tmData = null
+        forgetParts()
+        forgetSmooths()
         dirty = true
         changed = true
     }
@@ -617,12 +802,7 @@ namespace Arcade3D {
     //% blockId=arcade3d_clear_world
     //% group="World"
     export function clearWorld() {
-        clearMovingBlocks()
-        chunks = []
-        lastChunk = null
-        voxelCount = 0
-        dirty = true
-        changed = true
+        emptyWorld()
 
         if (running) {
             render()
@@ -719,6 +899,7 @@ namespace Arcade3D {
     //% block="set material $material palette color to $color"
     //% material.shadow=arcade3d_material
     //% blockId=arcade3d_material_color
+    //% advanced=true
     //% group="Materials"
     export function setMaterialColor(material: number, color: number) {
         lightVersion++
@@ -737,6 +918,7 @@ namespace Arcade3D {
      */
     //% block="set material $material shades $colors"
     //% blockId=arcade3d_material_shades
+    //% advanced=true
     //% group="Materials"
     export function setMaterialShades(material: number, colors: number[]) {
         lightVersion++
@@ -752,6 +934,7 @@ namespace Arcade3D {
      */
     //% block="smooth shading (dither) $enabled"
     //% blockId=arcade3d_dither
+    //% advanced=true
     //% group="Materials"
     export function setDithering(enabled: boolean) {
         lightVersion++
@@ -764,6 +947,7 @@ namespace Arcade3D {
      * are drawn). Keep separate scenes in chunks that don't share space.
      */
     //% block="only render blocks from x $x1 y $y1 z $z1 to x $x2 y $y2 z $z2"
+    //% advanced=true
     //% blockId=arcade3d_render_box group="Rendering"
     export function setRenderBox(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number) {
         changed = true
@@ -775,6 +959,7 @@ namespace Arcade3D {
 
     /** Render every block again. */
     //% block="render all blocks"
+    //% advanced=true
     //% blockId=arcade3d_render_all group="Rendering"
     export function clearRenderBox() {
         changed = true
@@ -784,14 +969,17 @@ namespace Arcade3D {
     /** Screen rectangle [minX, minY, maxX, maxY] the last render drew into (maxX < minX if nothing). */
     //% block="last render bounds"
     //% blockId=arcade3d_drawn_bounds
+    //% advanced=true
     //% group="Rendering"
     export function drawnBounds(): number[] {
-        return [boundMinX, boundMinY, boundMaxX, boundMaxY]
+        if (boundMaxX < boundMinX) return [boundMinX * px, boundMinY * px, -1, -1]
+        return [boundMinX * px, boundMinY * px, (boundMaxX + 1) * px - 1, (boundMaxY + 1) * px - 1]
     }
 
     //% block="set material $material texture to $style"
     //% material.shadow=arcade3d_material
     //% blockId=arcade3d_material_texture
+    //% advanced=true
     //% group="Textures"
     export function setMaterialTexture(
         material: number,
@@ -806,6 +994,7 @@ namespace Arcade3D {
     // A nonzero image pixel uses its exact palette color. Zero reveals the shaded base.
     //% block="set material $material texture image $tile"
     //% material.shadow=arcade3d_material
+    //% advanced=true
     //% blockId=arcade3d_tile_image group="Textures"
     //% tile.shadow=screen_image_picker
     export function setTextureImage(material: number, tile: Image) {
@@ -816,6 +1005,7 @@ namespace Arcade3D {
     //% block="set material $material texture scale to $scale"
     //% material.shadow=arcade3d_material
     //% blockId=arcade3d_texture_scale
+    //% advanced=true
     //% group="Textures"
     export function setTextureScale(material: number, scale: number) {
         changed = true
@@ -928,7 +1118,7 @@ namespace Arcade3D {
     // ==================================================
 
     // The camera's directions, worked out once per render.
-    let yawC = 1, yawS = 0, pitC = 1, pitS = 0, zoom = 100
+    let yawC = 1, yawS = 0, pitC = 1, pitS = 0, zoom = 100, rzoom = 100
 
     function prepareCamera() {
         yawC = Math.cos(cameraYaw)
@@ -936,6 +1126,8 @@ namespace Arcade3D {
         pitC = Math.cos(cameraPitch)
         pitS = Math.sin(cameraPitch)
         zoom = FOCAL_LENGTH * fieldOfView
+        // the rasterizer works in its own (maybe smaller) pixels
+        rzoom = zoom / px
     }
 
     /** Where a place is on the screen: [x, y, how far], or null if it is behind you. */
@@ -963,8 +1155,10 @@ namespace Arcade3D {
 
     //% block="set camera position x $x y $y z $z"
     //% blockId=arcade3d_camera_position
+    //% advanced=true
     //% group="Camera"
     export function setCameraPosition(x: number, y: number, z: number) {
+        if (x == cameraX && y == cameraY && z == cameraZ) return
         changed = true
         cameraX = x
         cameraY = y
@@ -973,15 +1167,19 @@ namespace Arcade3D {
 
     //% block="set camera rotation yaw $yaw pitch $pitch"
     //% blockId=arcade3d_camera_rotation
+    //% advanced=true
     //% group="Camera"
     export function setCameraRotation(yaw: number, pitch: number) {
+        pitch = clamp(pitch, -1.4, 1.4)
+        if (yaw == cameraYaw && pitch == cameraPitch) return
         changed = true
         cameraYaw = yaw
-        cameraPitch = clamp(pitch, -1.4, 1.4)
+        cameraPitch = pitch
     }
 
     //% block="move camera forward $forward sideways $sideways vertical $vertical"
     //% blockId=arcade3d_camera_move
+    //% advanced=true
     //% group="Camera"
     export function moveCamera(
         forward: number,
@@ -1000,6 +1198,7 @@ namespace Arcade3D {
 
     //% block="set field of view to $value"
     //% blockId=arcade3d_field_of_view
+    //% advanced=true
     //% group="Camera"
     export function setFieldOfView(value: number) {
         changed = true
@@ -1011,12 +1210,12 @@ namespace Arcade3D {
     // ==================================================
 
     function clearDepthBuffer() {
-        if (depthBuffer.length == 0) {
-            for (let i = 0; i < SCREEN_W * SCREEN_H; i++) depthBuffer.push(0)
+        if (!depthBuffer || depthBuffer.length != RW * RH * 2) depthBuffer = control.createBuffer(RW * RH * 2)
+        else depthBuffer.fill(0)
+        if (outlineOn) {
+            if (!faceIds || faceIds.length != RW * RH) faceIds = control.createBuffer(RW * RH)
+            else faceIds.fill(0)
         }
-        // Everything in this render gets a number higher than all the old ones,
-        // so the buffer never has to be emptied.
-        depthBase += 2 / NEAR_PLANE
     }
 
     // ==================================================
@@ -1054,6 +1253,20 @@ namespace Arcade3D {
             if (z < NEAR_PLANE) near++
         }
         if (near == 4) return
+        // fog: none, all of it, or changing across this face
+        fogMode = 0
+        if (fogOn) {
+            let zmin = Math.max(NEAR_PLANE, Math.min(Math.min(eZ[0], eZ[1]), Math.min(eZ[2], eZ[3])))
+            let zmax = Math.max(Math.max(eZ[0], eZ[1]), Math.max(eZ[2], eZ[3]))
+            if (zmin >= fogFar) {
+                if (!cutout) {
+                    activeTile = null
+                    color = fogColor
+                    shadeMix = 0
+                    activeTexture = TextureStyle.Solid
+                }
+            } else if (zmax > fogNear) fogMode = 1
+        }
         let n = 0
         let x0 = 100000, x1 = -100000, y0 = 100000, y1 = -100000
         for (let i = 0; i < 4; i++) {
@@ -1062,8 +1275,8 @@ namespace Arcade3D {
             if (near > 0 && (za >= NEAR_PLANE) != (zb >= NEAR_PLANE)) {
                 let t = (NEAR_PLANE - za) / (zb - za)
                 let iz = 1 / NEAR_PLANE
-                sX[n] = SCREEN_W / 2 + (eX[k] + (eX[i] - eX[k]) * t) * zoom * iz
-                sY[n] = SCREEN_H / 2 - (eY[k] + (eY[i] - eY[k]) * t) * zoom * iz
+                sX[n] = RW / 2 + (eX[k] + (eX[i] - eX[k]) * t) * rzoom * iz
+                sY[n] = RH / 2 - (eY[k] + (eY[i] - eY[k]) * t) * rzoom * iz
                 sI[n] = iz
                 sU[n] = (cU[k] + (cU[i] - cU[k]) * t) * iz
                 sV[n] = (cV[k] + (cV[i] - cV[k]) * t) * iz
@@ -1071,8 +1284,8 @@ namespace Arcade3D {
             }
             if (zb >= NEAR_PLANE) {
                 let iz = 1 / zb
-                sX[n] = SCREEN_W / 2 + eX[i] * zoom * iz
-                sY[n] = SCREEN_H / 2 - eY[i] * zoom * iz
+                sX[n] = RW / 2 + eX[i] * rzoom * iz
+                sY[n] = RH / 2 - eY[i] * rzoom * iz
                 sI[n] = iz
                 sU[n] = cU[i] * iz
                 sV[n] = cV[i] * iz
@@ -1086,7 +1299,7 @@ namespace Arcade3D {
             if (y < y0) y0 = y
             if (y > y1) y1 = y
         }
-        if (n < 3 || x1 < 0 || x0 > SCREEN_W || y1 < 0 || y0 > SCREEN_H) return
+        if (n < 3 || x1 < 0 || x0 > RW || y1 < 0 || y0 > RH) return
 
         // the biggest triangle gives the best planes
         let best = 0, det = 0
@@ -1102,9 +1315,10 @@ namespace Arcade3D {
         let ax = sX[best] - ox, ay = sY[best] - oy, bx = sX[best + 1] - ox, by = sY[best + 1] - oy
         let qa = sI[best] - sI[0], qb = sI[best + 1] - sI[0]
         let ix = (qa * by - qb * ay) / det, iy = (ax * qb - bx * qa) / det
-        let ic = sI[0] - ix * ox - iy * oy + depthBase
+        let ic = sI[0] - ix * ox - iy * oy
+        let dz = Math.round(ix * (DEPTH_SCALE * DEPTH_FIX))
 
-        let top = Math.max(0, Math.ceil(y0 - 0.5 - SEAM)), low = Math.min(SCREEN_H - 1, Math.floor(y1 - 0.5 + SEAM))
+        let top = Math.max(0, Math.ceil(y0 - 0.5 - SEAM)), low = Math.min(RH - 1, Math.floor(y1 - 0.5 + SEAM))
         if (top > low) return
         for (let y = top; y <= low; y++) {
             spanL[y] = 100000
@@ -1137,32 +1351,41 @@ namespace Arcade3D {
 
         if (top < boundMinY) boundMinY = top
         if (low > boundMaxY) boundMaxY = low
-        let wide0 = Math.max(0, Math.floor(x0)), wide1 = Math.min(SCREEN_W - 1, Math.ceil(x1))
+        let wide0 = Math.max(0, Math.floor(x0)), wide1 = Math.min(RW - 1, Math.ceil(x1))
         if (wide0 < boundMinX) boundMinX = wide0
         if (wide1 > boundMaxX) boundMaxX = wide1
 
         let plain = activeTexture == TextureStyle.Solid && !activeTile
-        if (plain && shadeMix <= 0) {
+        let ids = outlineOn ? faceIds : null
+        let fid = faceId
+        if (plain && shadeMix <= 0 && fogMode == 0) {
             for (let y = top; y <= low; y++) {
                 let l = Math.ceil(spanL[y] - 0.5 - SEAM), r = Math.floor(spanR[y] - 0.5 + SEAM)
                 if (l < 0) l = 0
-                if (r >= SCREEN_W) r = SCREEN_W - 1
+                if (r >= RW) r = RW - 1
                 if (l > r) continue
-                let index = y * SCREEN_W + l
-                let iz = ix * (l + 0.5) + iy * (y + 0.5) + ic
+                let at = (y * RW + l) << 1
+                // depth in whole numbers: no decimal maths in this loop
+                let z = Math.round((ix * (l + 0.5) + iy * (y + 0.5) + ic) * (DEPTH_SCALE * DEPTH_FIX))
                 let run = -1
                 for (let x = l; x <= r; x++) {
-                    if (iz > depthBuffer[index]) {
-                        depthBuffer[index] = iz
+                    let q = z >> 6
+                    if (q > depthBuffer.getNumber(NumberFormat.UInt16LE, at)) {
+                        depthBuffer.setNumber(NumberFormat.UInt16LE, at, q)
+                        if (ids) ids[at >> 1] = fid
                         if (run < 0) run = x
                     } else if (run >= 0) {
-                        framebuffer.fillRect(run, y, x - run, 1, color)
+                        if (px == 1) framebuffer.fillRect(run, y, x - run, 1, color)
+                        else framebuffer.fillRect(run * px, y * px, (x - run) * px, px, color)
                         run = -1
                     }
-                    index++
-                    iz += ix
+                    at += 2
+                    z += dz
                 }
-                if (run >= 0) framebuffer.fillRect(run, y, r - run + 1, 1, color)
+                if (run >= 0) {
+                    if (px == 1) framebuffer.fillRect(run, y, r - run + 1, 1, color)
+                    else framebuffer.fillRect(run * px, y * px, (r - run + 1) * px, px, color)
+                }
             }
             return
         }
@@ -1176,24 +1399,28 @@ namespace Arcade3D {
         let vx = (qa * by - qb * ay) / det, vy = (ax * qb - bx * qa) / det
         let vc = sV[0] - vx * ox - vy * oy
         let mix = plain ? shadeMix : 0
+        let fogging = fogMode == 1
+        let fogSpan = DEPTH_SCALE / (fogFar - fogNear)
         let dark = plain ? 0 : artMix
         let tile = activeTile
         let tw = tile ? tile.width : 1, th = tile ? tile.height : 1
         for (let y = top; y <= low; y++) {
             let l = Math.ceil(spanL[y] - 0.5 - SEAM), r = Math.floor(spanR[y] - 0.5 + SEAM)
             if (l < 0) l = 0
-            if (r >= SCREEN_W) r = SCREEN_W - 1
+            if (r >= RW) r = RW - 1
             if (l > r) continue
-            let index = y * SCREEN_W + l
+            let at = (y * RW + l) << 1
             let iz = ix * (l + 0.5) + iy * (y + 0.5) + ic
+            let z = Math.round(iz * (DEPTH_SCALE * DEPTH_FIX))
             let uz = ux * (l + 0.5) + uy * (y + 0.5) + uc
             let vz = vx * (l + 0.5) + vy * (y + 0.5) + vc
             let row = (y & 3) << 2
             for (let x = l; x <= r; x++) {
-                if (iz > depthBuffer[index]) {
+                let q = z >> 6
+                if (q > depthBuffer.getNumber(NumberFormat.UInt16LE, at)) {
                     let col = color
                     if (tile) {
-                        let u = uz / (iz - depthBase), v = vz / (iz - depthBase)
+                        let u = uz / iz, v = vz / iz
                         if (cutout) {
                             col = tile.getPixel(u * tw, v * th)
                         } else {
@@ -1204,15 +1431,20 @@ namespace Arcade3D {
                     } else if (plain) {
                         if (BAYER[row + (x & 3)] < mix) col = shadeAlt
                     } else {
-                        col = texturePixel(color, uz / (iz - depthBase), vz / (iz - depthBase))
+                        col = texturePixel(color, uz / iz, vz / iz)
                         if (dark > 0) if (BAYER[row + (x & 3)] < dark) col = artShadow
                     }
                     if (col > 0) {
-                        depthBuffer[index] = iz
-                        framebuffer.setPixel(x, y, col)
+                        // fog thickens with distance: (distance - near) / (far - near)
+                        if (fogging && BAYER[row + (x & 3)] < (DEPTH_SCALE / q - fogNear) * fogSpan / DEPTH_SCALE) col = fogColor
+                        if (ids) ids[at >> 1] = fid
+                        depthBuffer.setNumber(NumberFormat.UInt16LE, at, q)
+                        if (px == 1) framebuffer.setPixel(x, y, col)
+                        else framebuffer.fillRect(x * px, y * px, px, px, col)
                     }
                 }
-                index++
+                at += 2
+                z += dz
                 iz += ix
                 uz += ux
                 vz += vx
@@ -1251,6 +1483,53 @@ namespace Arcade3D {
             cY[i] = p[i * 3 + 1]
             cZ[i] = p[i * 3 + 2]
         }
+        faceId = idFromNormal(color)
+        fillQuad(color)
+    }
+
+    // An outline id from which way a face looks and its colour: faces that
+    // look the same way in the same colour get no line between them
+    function idFromNormal(color: number): number {
+        let ax = cX[1] - cX[0], ay = cY[1] - cY[0], az = cZ[1] - cZ[0]
+        let bx = cX[3] - cX[0], by = cY[3] - cY[0], bz = cZ[3] - cZ[0]
+        let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx
+        let l = Math.sqrt(nx * nx + ny * ny + nz * nz)
+        if (l < 0.000001) return 1 + color * 3
+        let key = (Math.round(nx / l * 2) + 2) * 25 + (Math.round(ny / l * 2) + 2) * 5 + Math.round(nz / l * 2) + 2
+        return 1 + (key * 5 + color * 3) % 254
+    }
+
+    /**
+     * For smooth shapes: one flat face of 3 or 4 corners [x, y, z, ...] in a
+     * material, lit by the sun from the direction it faces (nx, ny, nz:
+     * pointing out, length 1). Faces with the same group number get no
+     * outline between them.
+     */
+    export function paintShaded(p: number[], corners: number, material: number, nx: number, ny: number, nz: number, group: number) {
+        for (let i = 0; i < 4; i++) {
+            let k = i < corners ? i : corners - 1
+            cX[i] = p[k * 3]
+            cY[i] = p[k * 3 + 1]
+            cZ[i] = p[k * 3 + 2]
+            cU[i] = 0
+            cV[i] = 0
+        }
+        // turned away from the camera?
+        if (nx * (cameraX - cX[0]) + ny * (cameraY - cY[0]) + nz * (cameraZ - cZ[0]) <= 0) return
+        let direct = Math.max(0, nx * sunX + ny * sunY + nz * sunZ)
+        let brightness = ambientLight + direct * directionalStrength
+        if (direct > 0 && shadowsEnabled) {
+            // a shadow from the blocks? look from just outside the middle of the face
+            let mx = 0, my = 0, mz = 0
+            for (let i = 0; i < corners; i++) { mx += cX[i]; my += cY[i]; mz += cZ[i] }
+            if (isVoxelShadowed(mx / corners + nx * 0.6, my / corners + ny * 0.6, mz / corners + nz * 0.6)) brightness = ambientLight
+        }
+        let color = colorForLight(material, clamp(brightness, 0.1, 1))
+        activeTexture = TextureStyle.Solid
+        activeTile = null
+        artMix = 0
+        cutout = false
+        faceId = 1 + (group * 37) % 254
         fillQuad(color)
     }
 
@@ -1268,6 +1547,7 @@ namespace Arcade3D {
             cU[i] = i == 1 || i == 2 ? 0.999 : 0.001
             cV[i] = i >= 2 ? 0.999 : 0.001
         }
+        faceId = idFromNormal(1)
         fillQuad(1)
         cutout = false
         activeTile = null
@@ -1359,9 +1639,13 @@ namespace Arcade3D {
 
         brightness = clamp(brightness, 0.1, 1)
         lastBrightness = brightness
-        shadeMix = 0
         artMix = materialArtShade[slot(material)] ? clamp((0.85 - brightness) / 0.5, 0, 1) * 0.35 : 0
+        return colorForLight(material, brightness)
+    }
 
+    // The colour of a material at this brightness (0.1 to 1), with its shades
+    function colorForLight(material: number, brightness: number): number {
+        shadeMix = 0
         let ramp = materialRamps[slot(material)]
         if (ramp && ramp.length > 0) {
             let last = ramp.length - 1
@@ -1399,6 +1683,7 @@ namespace Arcade3D {
 
     //% block="set ambient light to $value"
     //% blockId=arcade3d_set_ambient
+    //% advanced=true
     //% group="Lighting"
     export function setAmbientLight(value: number) {
         lightVersion++
@@ -1408,6 +1693,7 @@ namespace Arcade3D {
 
     //% block="set directional light strength to $value"
     //% blockId=arcade3d_set_directional_strength
+    //% advanced=true
     //% group="Lighting"
     export function setDirectionalLightStrength(value: number) {
         lightVersion++
@@ -1417,6 +1703,7 @@ namespace Arcade3D {
 
     //% block="set sun direction x $x y $y z $z"
     //% blockId=arcade3d_set_sun_direction
+    //% advanced=true
     //% group="Lighting"
     export function setSunDirection(
         x: number,
@@ -1435,8 +1722,9 @@ namespace Arcade3D {
         }
     }
 
-    //% block="enable voxel shadows $enabled"
+    //% block="block shadows $enabled"
     //% blockId=arcade3d_set_shadows
+    //% advanced=true
     //% group="Lighting"
     export function setShadows(enabled: boolean) {
         lightVersion++
@@ -1464,7 +1752,7 @@ namespace Arcade3D {
                 let edge = (z < 0 || z > 7) && (y < 0 || y > 7)
                 for (let x = -1; x < 9; x++) {
                     if (edge) pad[i] = 0
-                    else if (inside && x >= 0 && x < 8) pad[i] = cells[x + 8 * y + 64 * z]
+                    else if (inside && x >= 0 && x < 8) pad[i] = ids[cells[x + 8 * y + 64 * z]]
                     else pad[i] = readBlock(p.x + x, p.y + y, p.z + z)
                     i++
                 }
@@ -1590,6 +1878,7 @@ namespace Arcade3D {
             activeTextureScale = 4
         }
 
+        faceId = 1 + (face * 41 + slot(material) * 7) % 254
         fillQuad(color)
     }
 
@@ -1651,8 +1940,10 @@ namespace Arcade3D {
                 let at = base + v * strideV
                 for (let u = 0; u < 8; u++) {
                     let face = pad[at]
+                    if (face == INSIDE) face = AIR
                     if (face != AIR) {
-                        if (pad[at + sign * strideN] != AIR) face = AIR
+                        let next = pad[at + sign * strideN]
+                        if (next != AIR && next != INSIDE) face = AIR
                         else {
                             any = true
                             // blocks in the shadow do not merge with sunny ones
@@ -1767,6 +2058,7 @@ namespace Arcade3D {
             let flat = dx * yawS + dz * yawC
             let deep = dy * pitS + flat * pitC
             if (deep < -7) continue
+            if (viewFar > 0 && deep > viewFar + 7) continue
             let side = dx * yawC - dz * yawS
             let wideX = (deep > 0 ? deep : 0) * SCREEN_W / 2 / zoom + 7 * (1 + SCREEN_W / 2 / zoom)
             if (side > wideX || side < -wideX) continue
@@ -1795,6 +2087,7 @@ namespace Arcade3D {
                 texDark = look[k + 5]
                 texDark2 = look[k + 6]
                 texLight = look[k + 7]
+                faceId = 1 + ((axis * 2 + (m[i + 1] > 0 ? 1 : 0)) * 41 + s * 7) % 254
                 if (axis == 0) {
                     cX[0] = plane; cX[1] = plane; cX[2] = plane; cX[3] = plane
                     cY[0] = u; cY[1] = u2; cY[2] = u2; cY[3] = u
@@ -1840,6 +2133,7 @@ namespace Arcade3D {
 
     //% block="change rendering to $newMode"
     //% blockId=arcade3d_change_rendering
+    //% advanced=true
     //% group="Rendering"
     //% weight=120
     export function changeRendering(newMode: RenderMode) {
@@ -1849,6 +2143,7 @@ namespace Arcade3D {
 
     //% block="get rendering mode"
     //% blockId=arcade3d_get_rendering_mode
+    //% advanced=true
     //% group="Rendering"
     export function getRenderingMode(): RenderMode {
         return mode
@@ -1856,6 +2151,7 @@ namespace Arcade3D {
 
     //% block="render 3D world"
     //% blockId=arcade3d_render
+    //% advanced=true
     //% group="Rendering"
     export function render() {
         if (!running || mode != RenderMode.ThreeD) {
@@ -1863,18 +2159,127 @@ namespace Arcade3D {
         }
 
         changed = false
-        framebuffer.fill(0)
-        clearDepthBuffer()
         prepareCamera()
-        boundMinX = SCREEN_W
-        boundMinY = SCREEN_H
+        drawSky()
+        clearDepthBuffer()
+        boundMinX = RW
+        boundMinY = RH
         boundMaxX = -1
         boundMaxY = -1
         renderGreedyWorld()
         renderBodies()
         for (let paint of painters) paint()
+        drawOutlines()
 
         scene.setBackgroundImage(framebuffer)
+    }
+
+    // A smooth gradient from skyTop high up to skyLow at the horizon
+    function drawSky() {
+        if (!skyOn) {
+            framebuffer.fill(0)
+            return
+        }
+        let horizon = SCREEN_H / 2 + Math.tan(cameraPitch) * zoom
+        let span = SCREEN_H * 0.9
+        for (let y = 0; y < SCREEN_H; y++) {
+            let t = (horizon - y) / span
+            if (t <= 0.04) framebuffer.fillRect(0, y, SCREEN_W, 1, skyLow)
+            else if (t >= 0.96) framebuffer.fillRect(0, y, SCREEN_W, 1, skyTop)
+            else {
+                let row = (y & 3) << 2
+                for (let x = 0; x < SCREEN_W; x++) framebuffer.setPixel(x, y, BAYER[row + (x & 3)] < t ? skyTop : skyLow)
+            }
+        }
+    }
+
+    // Dark lines where two faces meet, and around everything. A pixel gets a
+    // line if a neighbour shows another face, or if the depth jumps there
+    // (1/distance changes evenly across a flat face, so a jump is an edge).
+    function drawOutlines() {
+        if (!outlineOn || !faceIds) return
+        let d = depthBuffer
+        for (let y = 1; y < RH - 1; y++) {
+            let at = y * RW + 1
+            for (let x = 1; x < RW - 1; x++) {
+                let here = d.getNumber(NumberFormat.UInt16LE, at << 1)
+                if (here > 0) {
+                    let id = faceIds[at]
+                    let line = false
+                    let l = d.getNumber(NumberFormat.UInt16LE, (at - 1) << 1)
+                    let r = d.getNumber(NumberFormat.UInt16LE, (at + 1) << 1)
+                    let u = d.getNumber(NumberFormat.UInt16LE, (at - RW) << 1)
+                    let b = d.getNumber(NumberFormat.UInt16LE, (at + RW) << 1)
+                    // another face next to it, and this one is the nearer
+                    if ((faceIds[at + 1] != id && here >= r) || (faceIds[at - 1] != id && here > l)
+                        || (faceIds[at + RW] != id && here >= b) || (faceIds[at - RW] != id && here > u)) line = true
+                    // a jump in depth, and this side is the nearer one
+                    else if ((Math.abs(l + r - 2 * here) * 10 > here && here >= l && here >= r)
+                        || (Math.abs(u + b - 2 * here) * 10 > here && here >= u && here >= b)) line = true
+                    if (line && fogOn) {
+                        // lines fade with the fog too
+                        let far = DEPTH_SCALE / here
+                        if (far >= fogFar || BAYER[((y & 3) << 2) + (x & 3)] < (far - fogNear) / (fogFar - fogNear)) line = false
+                    }
+                    if (line) {
+                        if (px == 1) framebuffer.setPixel(x, y, outlineColor)
+                        else framebuffer.fillRect(x * px, y * px, px, px, outlineColor)
+                    }
+                }
+                at++
+            }
+        }
+    }
+
+    // ==================================================
+    // THE LOOK: SKY, FOG, OUTLINES
+    // ==================================================
+
+    /** The sky fades from one colour high up to another at the horizon. */
+    //% block="3D sky from $top at the top to $low at the horizon" blockId=arcade3d_sky
+    //% top.shadow=colorindexpicker top.defl=8 low.shadow=colorindexpicker low.defl=9
+    //% group="Look" weight=100
+    export function setSky(top: number, low: number) {
+        skyOn = true
+        skyTop = clamp(Math.floor(top), 1, 15)
+        skyLow = clamp(Math.floor(low), 1, 15)
+        if (fogOn) fogColor = skyLow
+        changed = true
+    }
+
+    /** No sky gradient: the scene's background colour shows instead. */
+    //% block="3D plain background" blockId=arcade3d_no_sky
+    //% group="Look" weight=99
+    export function noSky() {
+        skyOn = false
+        changed = true
+    }
+
+    /**
+     * Far away things fade into the colour of the horizon. Nothing past
+     * the far distance is drawn, which is faster too.
+     */
+    //% block="3D fog $on from $near to $far blocks" blockId=arcade3d_fog
+    //% on.shadow=toggleOnOff on.defl=true near.defl=16 far.defl=40
+    //% group="Look" weight=95
+    export function setFog(on: boolean, near: number, far: number) {
+        fogOn = on
+        fogNear = Math.max(0, near)
+        fogFar = Math.max(fogNear + 1, far)
+        fogColor = skyOn ? skyLow : 1
+        if (on) viewFar = Math.max(viewFar, 0) == 0 ? fogFar : Math.min(viewFar, fogFar)
+        changed = true
+    }
+
+    /** Thin lines where faces meet and around everything, like a clean drawing. */
+    //% block="3D outline edges $on in colour $color" blockId=arcade3d_outlines
+    //% on.shadow=toggleOnOff on.defl=true color.shadow=colorindexpicker color.defl=15
+    //% group="Look" weight=90
+    export function setOutlines(on: boolean, color: number) {
+        outlineOn = on
+        outlineColor = clamp(Math.floor(color), 1, 15)
+        faceIds = null
+        changed = true
     }
 
     // ==================================================
@@ -1883,6 +2288,7 @@ namespace Arcade3D {
 
     //% block="start 3D engine"
     //% blockId=arcade3d_start
+    //% advanced=true
     //% group="Engine"
     export function start() {
         if (!running) previous = scene.backgroundImage()
@@ -1909,6 +2315,7 @@ namespace Arcade3D {
 
     //% block="stop 3D engine"
     //% blockId=arcade3d_stop
+    //% advanced=true
     //% group="Engine"
     export function stop() {
         if (running && previous) scene.setBackgroundImage(previous)
@@ -1919,6 +2326,7 @@ namespace Arcade3D {
 
     //% block="is 3D engine running"
     //% blockId=arcade3d_is_running
+    //% advanced=true
     //% group="Engine"
     export function isRunning(): boolean {
         return running
@@ -1977,6 +2385,7 @@ namespace Arcade3D {
      */
     //% block="tile $tile builds material $material height $height"
     //% material.shadow=arcade3d_material
+    //% advanced=true
     //% blockId=arcade3d_tile_material group="Tilemap" weight=100
     //% tile.shadow=tileset_tile_picker tile.decompileIndirectFixedInstances=true
     //% height.defl=1
@@ -1990,6 +2399,7 @@ namespace Arcade3D {
      * a flat floor block showing the art.
      */
     //% block="tile $tile builds block with its own art height $height"
+    //% advanced=true
     //% blockId=arcade3d_tile_art group="Tilemap" weight=99
     //% tile.shadow=tileset_tile_picker tile.decompileIndirectFixedInstances=true
     //% height.defl=1
@@ -2009,6 +2419,7 @@ namespace Arcade3D {
     /** Wall tiles that have no block of their own use this material and height. */
     //% block="walls without a block: material $material height $height"
     //% material.shadow=arcade3d_material
+    //% advanced=true
     //% blockId=arcade3d_tile_walls group="Tilemap" weight=90
     //% material.defl=3 height.defl=2
     export function setTilemapWalls(material: number, height: number) {
@@ -2019,6 +2430,7 @@ namespace Arcade3D {
     /** Floor block under tiles that have no flat block of their own (material 0 = no floor). */
     //% block="tilemap floor material $material"
     //% material.shadow=arcade3d_material
+    //% advanced=true
     //% blockId=arcade3d_tile_floor group="Tilemap" weight=89
     export function setTilemapFloor(material: number) {
         tmFloor = Math.max(0, Math.floor(material))
@@ -2026,6 +2438,7 @@ namespace Arcade3D {
 
     /** Colour used to shade tile-art blocks on faces turned away from the sun. */
     //% block="tile art shadow colour $color"
+    //% advanced=true
     //% blockId=arcade3d_tile_shadow group="Tilemap" weight=88
     //% color.defl=15
     export function setTileArtShadow(color: number) {
@@ -2102,6 +2515,7 @@ namespace Arcade3D {
      * given height; the floor (if set) goes one block below.
      */
     //% block="build 3D world from tilemap || at height $baseY"
+    //% advanced=true
     //% blockId=arcade3d_build_tilemap group="Tilemap" weight=80
     //% expandableArgumentMode="toggle"
     export function buildFromTilemap(baseY?: number) {
@@ -2137,6 +2551,7 @@ namespace Arcade3D {
      * set wall) are rebuilt, and a new tilemap is built from scratch.
      */
     //% block="auto-update 3D world from tilemap $enabled"
+    //% advanced=true
     //% blockId=arcade3d_sync_tilemap group="Tilemap" weight=79
     export function syncTilemap(enabled: boolean) {
         tmSync = enabled
@@ -2145,6 +2560,7 @@ namespace Arcade3D {
 
     /** Rebuild one tile's column, e.g. after changing it. */
     //% block="update 3D tile at column $col row $row"
+    //% advanced=true
     //% blockId=arcade3d_update_tile group="Tilemap" weight=78
     export function updateTile(col: number, row: number) {
         let tm = currentTilemap()
@@ -2172,6 +2588,7 @@ namespace Arcade3D {
 
     /** World x of a tilemap pixel x position (e.g. a sprite's x). */
     //% block="3D x of tilemap pixel x $px"
+    //% advanced=true
     //% blockId=arcade3d_tile_world_x group="Tilemap" weight=70
     export function worldX(px: number): number {
         let tm = currentTilemap()
@@ -2180,6 +2597,7 @@ namespace Arcade3D {
 
     /** World z of a tilemap pixel y position (e.g. a sprite's y). */
     //% block="3D z of tilemap pixel y $py"
+    //% advanced=true
     //% blockId=arcade3d_tile_world_z group="Tilemap" weight=69
     export function worldZ(py: number): number {
         let tm = currentTilemap()
@@ -2193,6 +2611,7 @@ namespace Arcade3D {
      * it looks with "set camera rotation".
      */
     //% block="camera follows sprite $sprite eye height $eye"
+    //% advanced=true
     //% blockId=arcade3d_camera_sprite group="Tilemap" weight=68
     //% sprite.shadow=variables_get sprite.defl=mySprite eye.defl=0.6
     export function cameraFollowSprite(sprite: Sprite, eye: number) {
@@ -2204,8 +2623,9 @@ namespace Arcade3D {
     // INFORMATION
     // ==================================================
 
-    //% block="get voxel count"
+    //% block="number of blocks in the 3D world"
     //% blockId=arcade3d_voxel_count
+    //% advanced=true
     //% group="Information"
     export function getVoxelCount(): number {
         return voxelCount
@@ -2213,6 +2633,7 @@ namespace Arcade3D {
 
     //% block="get camera X"
     //% blockId=arcade3d_camera_x
+    //% advanced=true
     //% group="Information"
     export function getCameraX(): number {
         return cameraX
@@ -2220,6 +2641,7 @@ namespace Arcade3D {
 
     //% block="get camera Y"
     //% blockId=arcade3d_camera_y
+    //% advanced=true
     //% group="Information"
     export function getCameraY(): number {
         return cameraY
@@ -2227,6 +2649,7 @@ namespace Arcade3D {
 
     //% block="get camera Z"
     //% blockId=arcade3d_camera_z
+    //% advanced=true
     //% group="Information"
     export function getCameraZ(): number {
         return cameraZ
@@ -2419,6 +2842,11 @@ namespace Arcade3D {
         setSunDirection(-0.4, 0.85, -0.5)
         setFrameTime(0)
         setExactShadows(true)
+        // the look: smooth shading, a sky that fades to the horizon, fog, outlines
+        setDithering(true)
+        setSky(sky, sky == 1 ? 9 : 1)
+        setFog(true, 18, 44)
+        setOutlines(true, 15)
         clearThings()
         forgetParts()
         if (!started) {
@@ -2602,11 +3030,15 @@ namespace Arcade3D {
     let pushZ = 0
     let stepTime = 0
     let crosshair: Sprite = null
+    // the player only takes over the camera once a player block is used,
+    // so "start 3D game" plus your own camera blocks works too
+    let playerOn = false
 
     /** Puts the player somewhere. y is the height of the feet: 0 is on the floor. */
     //% block="put player at x $x y $y z $z" blockId=arcade3d_easy_place
     //% group="Player" weight=100
     export function placePlayer(x: number, y: number, z: number) {
+        playerOn = true
         playerX = x
         playerY = y
         playerZ = z
@@ -2622,6 +3054,7 @@ namespace Arcade3D {
     //% speed.defl=4
     //% group="Player" weight=95
     export function controlPlayer(speed: number) {
+        playerOn = true
         playerSpeed = speed
     }
 
@@ -2629,6 +3062,7 @@ namespace Arcade3D {
     //% block="player looks to $degrees °" blockId=arcade3d_easy_look
     //% group="Player" weight=90
     export function setPlayerAngle(degrees: number) {
+        playerOn = true
         playerAngle = degrees
         moveEye()
     }
@@ -2643,6 +3077,7 @@ namespace Arcade3D {
     //% block="player looks up by $degrees °" blockId=arcade3d_easy_tilt
     //% group="Player" weight=89
     export function setPlayerTilt(degrees: number) {
+        playerOn = true
         playerTilt = degrees
         moveEye()
     }
@@ -2678,7 +3113,7 @@ namespace Arcade3D {
         crosshair = sprites.create(picture)
         crosshair.setFlag(SpriteFlag.Ghost, true)
         crosshair.setFlag(SpriteFlag.RelativeToCamera, true)
-        crosshair.setPosition(80, 60)
+        crosshair.setPosition(screen.width / 2, screen.height / 2)
         crosshair.z = 100
     }
 
@@ -3281,7 +3716,7 @@ namespace Arcade3D {
     function updateEasy() {
         if (!isRunning() || stopped) return
         const dt = Math.min(0.05, game.eventContext().deltaTime)
-        updatePlayer(dt)
+        if (playerOn) updatePlayer(dt)
         const now = game.runtime()
         for (const t of things.slice()) {
             updateThing(t, dt)
@@ -3313,7 +3748,8 @@ namespace Arcade3D {
             }
         }
         updateShots(dt)
-        redraw()
+        // a still scene is not drawn again: saves the console's time and battery
+        if (things.length > 0 || shots.length > 0 || bits.length > 0) redraw()
     }
 
     /** Pushes the player away from something, for example when it hurts. */
@@ -3348,6 +3784,7 @@ namespace Arcade3D {
             const dz = t.z - getCameraZ()
             const deep = dx * sin + dz * cos
             if (deep < -1.5 * t.size || Math.abs(dx * cos - dz * sin) > deep * 1.1 + 3 * t.size) continue
+            if (viewDistance() > 0 && deep > viewDistance() + 2) continue
             if (t.picture) paintThickPicture(t, now < t._flash)
             else paintParts(t, now < t._flash)
             if (t.health < t.maxHealth) paintBar(t, cos, sin)
@@ -3834,5 +4271,421 @@ namespace Arcade3D {
             if (!done) placePlayer(x, y, z)
             done = true
         })
+    }
+}
+
+/**
+ * 3DArcade smooth shapes - real slopes and curves, made of flat faces
+ *
+ *   let hill = Arcade3D.createSmooth(SmoothShape.Ramp, Block3D.Grass, 4, 2, 6, 10, 0, 4)
+ *   Arcade3D.addSmooth(SmoothShape.Roof, Block3D.Brick, 7, 3, 7, 10, 4, 10)
+ *
+ * They are drawn as polygons, not cubes. Inside, invisible blocks make them
+ * solid: the player stands on them and shots stop at them.
+ */
+
+enum SmoothShape {
+    //% block="ramp"
+    Ramp,
+    //% block="roof"
+    Roof,
+    //% block="pyramid"
+    Pyramid,
+    //% block="ball"
+    Ball,
+    //% block="cylinder"
+    Cylinder,
+    //% block="cone"
+    Cone,
+    //% block="dome"
+    Dome
+}
+
+namespace Arcade3D {
+    const ROUND = 16      // corners around round shapes
+    const RINGS = 8       // rings from bottom to top of a ball
+
+    /** A smooth shape: slopes and curves instead of cubes. You can change it later. */
+    //% blockNamespace=Arcade3D
+    export class Smooth3D {
+        _faces: number[]      // [corners, group, nx, ny, nz, x, y, z, ...] for every face
+        _cells: number[]      // the invisible blocks it put into the world: x, y, z, ...
+        _id: number
+
+        constructor(
+            public shape: number, public material: number,
+            public x: number, public y: number, public z: number,
+            public w: number, public h: number, public d: number,
+            public turned: number
+        ) {
+            this._faces = null
+            this._cells = []
+            this._id = nextSmooth++
+        }
+
+        /** Moves it by this many blocks: x right, y up, z forward. */
+        //% block="move $this(shape) by x $x y $y z $z" blockId=arcade3d_smooth_move
+        //% inlineInputMode=inline
+        //% group="Smooth shapes" weight=90
+        move(x: number, y: number, z: number) {
+            this.place(this.x + x, this.y + y, this.z + z)
+        }
+
+        /** Puts its lowest corner here. Halves are fine: it does not have to sit on the grid. */
+        //% block="put $this(shape) at x $x y $y z $z" blockId=arcade3d_smooth_place
+        //% inlineInputMode=inline
+        //% group="Smooth shapes" weight=89
+        place(x: number, y: number, z: number) {
+            this._lift()
+            this.x = x
+            this.y = y
+            this.z = z
+            this._land()
+        }
+
+        //% block="make $this(shape) width $w height $h depth $d" blockId=arcade3d_smooth_size
+        //% w.defl=4 h.defl=2 d.defl=4 inlineInputMode=inline
+        //% group="Smooth shapes" weight=88
+        resize(w: number, h: number, d: number) {
+            this._lift()
+            this.w = Math.max(0.1, w)
+            this.h = Math.max(0.1, h)
+            this.d = Math.max(0.1, d)
+            this._land()
+        }
+
+        /** A quarter turn, in its own place. A ramp then rises to another side. */
+        //% block="turn $this(shape)" blockId=arcade3d_smooth_turn
+        //% group="Smooth shapes" weight=87
+        turn() {
+            this._lift()
+            this.turned = (this.turned + 1) & 3
+            this._land()
+        }
+
+        //% block="paint $this(shape) with $material" blockId=arcade3d_smooth_paint
+        //% material.shadow=arcade3d_material
+        //% group="Smooth shapes" weight=86
+        paint(material: number) {
+            this.material = material
+            redraw()
+        }
+
+        /** Another one that looks the same. */
+        //% block="copy of $this(shape) at x $x y $y z $z" blockId=arcade3d_smooth_copy
+        //% blockSetVariable=shape2 inlineInputMode=inline
+        //% group="Smooth shapes" weight=85
+        copyTo(x: number, y: number, z: number): Smooth3D {
+            return createSmooth(this.shape, this.material, this.w, this.h, this.d, x, y, z, this.turned)
+        }
+
+        //% block="remove $this(shape)" blockId=arcade3d_smooth_remove
+        //% group="Smooth shapes" weight=84
+        remove() {
+            if (!smooths.removeElement(this)) return
+            this._lift()
+            redraw()
+        }
+
+        // Takes its invisible blocks out of the world (other shapes keep theirs)
+        _lift() {
+            for (let i = 0; i < this._cells.length; i += 3) {
+                const x = this._cells[i], y = this._cells[i + 1], z = this._cells[i + 2]
+                if (getBlock(x, y, z) == INSIDE) setBlock(x, y, z, AIR)
+            }
+            this._cells = []
+            this._faces = null
+            // shapes that overlapped this one put their blocks back
+            for (const o of smooths) if (o != this && o._overlaps(this)) o._fill()
+            redraw()
+        }
+
+        // Puts it into the world again after a change
+        _land() {
+            if (smooths.indexOf(this) < 0) return
+            this._fill()
+            redraw()
+        }
+
+        _overlaps(o: Smooth3D): boolean {
+            return this.x < o.x + o.w && o.x < this.x + this.w && this.y < o.y + o.h && o.y < this.y + this.h
+                && this.z < o.z + o.d && o.z < this.z + this.d
+        }
+
+        // Invisible blocks in every cell whose middle is inside the shape
+        _fill() {
+            for (let bx = Math.floor(this.x); bx < this.x + this.w; bx++) {
+                for (let by = Math.floor(this.y); by < this.y + this.h; by++) {
+                    for (let bz = Math.floor(this.z); bz < this.z + this.d; bz++) {
+                        if (!this._inside(bx + 0.5, by + 0.5, bz + 0.5)) continue
+                        if (getBlock(bx, by, bz) != AIR) continue
+                        setBlock(bx, by, bz, INSIDE)
+                        this._cells.push(bx)
+                        this._cells.push(by)
+                        this._cells.push(bz)
+                    }
+                }
+            }
+        }
+
+        // Is this place inside? Works in the shape's own box, 0 to 1 on every side.
+        _inside(wx: number, wy: number, wz: number): boolean {
+            const a = (wx - this.x) / this.w, Y = (wy - this.y) / this.h, c = (wz - this.z) / this.d
+            if (a < 0 || a > 1 || Y < 0 || Y > 1 || c < 0 || c > 1) return false
+            // undo the turn
+            let X = a, Z = c
+            if (this.turned == 1) { X = 1 - c; Z = a }
+            else if (this.turned == 2) { X = 1 - a; Z = 1 - c }
+            else if (this.turned == 3) { X = c; Z = 1 - a }
+            const p = 2 * X - 1, q = 2 * Y - 1, r = 2 * Z - 1
+            if (this.shape == SmoothShape.Ramp) return Y <= Z
+            if (this.shape == SmoothShape.Roof) return Y <= 1 - Math.abs(r)
+            if (this.shape == SmoothShape.Pyramid) return Y <= 1 - Math.max(Math.abs(p), Math.abs(r))
+            if (this.shape == SmoothShape.Ball) return p * p + q * q + r * r <= 1
+            if (this.shape == SmoothShape.Cylinder) return p * p + r * r <= 1
+            if (this.shape == SmoothShape.Cone) return Math.sqrt(p * p + r * r) <= 1 - Y
+            return p * p + Y * Y + r * r <= 1      // dome
+        }
+
+        // From the shape's own box (0 to 1) to the world, with the turn
+        _world(X: number, Y: number, Z: number, out: number[]) {
+            let a = X, c = Z
+            if (this.turned == 1) { a = Z; c = 1 - X }
+            else if (this.turned == 2) { a = 1 - X; c = 1 - Z }
+            else if (this.turned == 3) { a = 1 - Z; c = X }
+            out.push(this.x + a * this.w)
+            out.push(this.y + Y * this.h)
+            out.push(this.z + c * this.d)
+        }
+
+        // Builds the list of faces (only after a change)
+        _build() {
+            const f: number[] = []
+            const s = this
+            // one face from corners given in the box: [X, Y, Z, X, Y, Z, ...]
+            const face = (group: number, box: number[]) => {
+                const n = box.length / 3
+                const w: number[] = []
+                for (let i = 0; i < n; i++) s._world(box[i * 3], box[i * 3 + 1], box[i * 3 + 2], w)
+                // which way it looks: away from the middle of the shape
+                let nx = (w[4] - w[1]) * (w[n * 3 - 1] - w[2]) - (w[5] - w[2]) * (w[n * 3 - 2] - w[1])
+                let ny = (w[5] - w[2]) * (w[n * 3 - 3] - w[0]) - (w[3] - w[0]) * (w[n * 3 - 1] - w[2])
+                let nz = (w[3] - w[0]) * (w[n * 3 - 2] - w[1]) - (w[4] - w[1]) * (w[n * 3 - 3] - w[0])
+                const l = Math.sqrt(nx * nx + ny * ny + nz * nz)
+                if (l < 0.0000001) return
+                nx /= l; ny /= l; nz /= l
+                let mx = 0, my = 0, mz = 0
+                for (let i = 0; i < n; i++) { mx += w[i * 3]; my += w[i * 3 + 1]; mz += w[i * 3 + 2] }
+                const cx = s.x + s.w / 2, cy = s.y + s.h / 2, cz = s.z + s.d / 2
+                if (nx * (mx / n - cx) + ny * (my / n - cy) + nz * (mz / n - cz) < 0) { nx = -nx; ny = -ny; nz = -nz }
+                f.push(n); f.push(group); f.push(nx); f.push(ny); f.push(nz)
+                for (const v of w) f.push(v)
+            }
+            const sh = this.shape
+            if (sh == SmoothShape.Ramp) {
+                face(0, [0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1])          // bottom
+                face(1, [0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1])          // high back
+                face(2, [0, 0, 0, 1, 0, 0, 1, 1, 1, 0, 1, 1])          // slope
+                face(3, [0, 0, 0, 0, 0, 1, 0, 1, 1])                   // sides
+                face(4, [1, 0, 0, 1, 0, 1, 1, 1, 1])
+            } else if (sh == SmoothShape.Roof) {
+                face(0, [0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1])
+                face(1, [0, 0, 0, 1, 0, 0, 1, 1, 0.5, 0, 1, 0.5])
+                face(2, [0, 0, 1, 1, 0, 1, 1, 1, 0.5, 0, 1, 0.5])
+                face(3, [0, 0, 0, 0, 0, 1, 0, 1, 0.5])
+                face(4, [1, 0, 0, 1, 0, 1, 1, 1, 0.5])
+            } else if (sh == SmoothShape.Pyramid) {
+                face(0, [0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1])
+                face(1, [0, 0, 0, 1, 0, 0, 0.5, 1, 0.5])
+                face(2, [1, 0, 0, 1, 0, 1, 0.5, 1, 0.5])
+                face(3, [1, 0, 1, 0, 0, 1, 0.5, 1, 0.5])
+                face(4, [0, 0, 1, 0, 0, 0, 0.5, 1, 0.5])
+            } else if (sh == SmoothShape.Cylinder || sh == SmoothShape.Cone) {
+                for (let i = 0; i < ROUND; i++) {
+                    const a0 = i * 2 * Math.PI / ROUND, a1 = (i + 1) * 2 * Math.PI / ROUND
+                    const x0 = 0.5 + Math.cos(a0) / 2, z0 = 0.5 + Math.sin(a0) / 2
+                    const x1 = 0.5 + Math.cos(a1) / 2, z1 = 0.5 + Math.sin(a1) / 2
+                    face(0, [0.5, 0, 0.5, x0, 0, z0, x1, 0, z1])                          // bottom
+                    if (sh == SmoothShape.Cylinder) {
+                        face(1, [x0, 0, z0, x1, 0, z1, x1, 1, z1, x0, 1, z0])            // side
+                        face(2, [0.5, 1, 0.5, x0, 1, z0, x1, 1, z1])                      // top
+                    } else face(1, [x0, 0, z0, x1, 0, z1, 0.5, 1, 0.5])
+                }
+            } else {
+                // ball: rings from bottom to top; dome: the top half, standing on its flat side
+                const dome = sh == SmoothShape.Dome
+                const from = dome ? RINGS / 2 : 0
+                for (let ring = from; ring < RINGS; ring++) {
+                    const b0 = -Math.PI / 2 + ring * Math.PI / RINGS, b1 = b0 + Math.PI / RINGS
+                    const y0 = dome ? Math.sin(b0) : 0.5 + Math.sin(b0) / 2, y1 = dome ? Math.sin(b1) : 0.5 + Math.sin(b1) / 2
+                    const r0 = Math.cos(b0) / 2, r1 = Math.cos(b1) / 2
+                    for (let i = 0; i < ROUND; i++) {
+                        const a0 = i * 2 * Math.PI / ROUND, a1 = (i + 1) * 2 * Math.PI / ROUND
+                        const c0 = Math.cos(a0), s0 = Math.sin(a0), c1 = Math.cos(a1), s1 = Math.sin(a1)
+                        if (r1 < 0.001) face(1, [0.5 + c0 * r0, y0, 0.5 + s0 * r0, 0.5 + c1 * r0, y0, 0.5 + s1 * r0, 0.5, y1, 0.5])
+                        else if (r0 < 0.001) face(1, [0.5, y0, 0.5, 0.5 + c1 * r1, y1, 0.5 + s1 * r1, 0.5 + c0 * r1, y1, 0.5 + s0 * r1])
+                        else face(1, [0.5 + c0 * r0, y0, 0.5 + s0 * r0, 0.5 + c1 * r0, y0, 0.5 + s1 * r0,
+                            0.5 + c1 * r1, y1, 0.5 + s1 * r1, 0.5 + c0 * r1, y1, 0.5 + s0 * r1])
+                        if (dome && ring == from) face(0, [0.5, 0, 0.5, 0.5 + c0 / 2, 0, 0.5 + s0 / 2, 0.5 + c1 / 2, 0, 0.5 + s1 / 2])
+                    }
+                }
+            }
+            this._faces = f
+        }
+
+        _paint() {
+            if (!this._faces) this._build()
+            const f = this._faces
+            const far = viewDistance()
+            if (far > 0) {
+                const dx = this.x + this.w / 2 - getCameraX(), dz = this.z + this.d / 2 - getCameraZ()
+                if (Math.sqrt(dx * dx + dz * dz) > far + Math.max(this.w, this.d)) return
+            }
+            let i = 0
+            while (i < f.length) {
+                const n = f[i]
+                const corners: number[] = []
+                for (let k = 0; k < n * 3; k++) corners.push(f[i + 5 + k])
+                paintShaded(corners, n, this.material, f[i + 2], f[i + 3], f[i + 4], this._id * 8 + f[i + 1])
+                i += 5 + n * 3
+            }
+        }
+    }
+
+    let smooths: Smooth3D[] = []
+    let nextSmooth = 1
+    let smoothPainting = false
+
+    function paintSmooths() {
+        for (const s of smooths) s._paint()
+    }
+
+    /** Forgets all smooth shapes (start 3D game and clear 3D world do that). */
+    export function forgetSmooths() {
+        smooths = []
+    }
+
+    /**
+     * A smooth shape: a ramp, roof, pyramid, ball, cylinder, cone or dome,
+     * drawn with real slopes and curves. x, y and z are its lowest corner.
+     */
+    //% block="put smooth $shape of $material width $w height $h depth $d at x $x y $y z $z || turned $turned"
+    //% blockId=arcade3d_smooth
+    //% material.shadow=arcade3d_material
+    //% w.defl=4 h.defl=2 d.defl=4 turned.defl=0
+    //% inlineInputMode=inline
+    //% group="Smooth shapes" weight=100
+    export function addSmooth(shape: SmoothShape, material: number, w: number, h: number, d: number, x: number, y: number, z: number, turned?: number) {
+        createSmooth(shape, material, w, h, d, x, y, z, turned)
+    }
+
+    /** The same, but in a variable, so that you can change it later. */
+    //% block="new smooth $shape of $material width $w height $h depth $d at x $x y $y z $z || turned $turned"
+    //% blockId=arcade3d_new_smooth blockSetVariable=shape
+    //% material.shadow=arcade3d_material
+    //% w.defl=4 h.defl=2 d.defl=4 turned.defl=0
+    //% inlineInputMode=inline
+    //% group="Smooth shapes" weight=99
+    export function createSmooth(shape: SmoothShape, material: number, w: number, h: number, d: number, x: number, y: number, z: number, turned?: number): Smooth3D {
+        if (!smoothPainting) {
+            smoothPainting = true
+            onPaint(paintSmooths)
+        }
+        const s = new Smooth3D(shape, material, x, y, z, Math.max(0.1, w), Math.max(0.1, h), Math.max(0.1, d), (turned || 0) & 3)
+        smooths.push(s)
+        s._land()
+        return s
+    }
+
+    // ==================================================
+    // MODELS: GROUPS OF PARTS AND SMOOTH SHAPES
+    // ==================================================
+
+    /** A group of parts and smooth shapes that move, copy and go away together. */
+    //% blockNamespace=Arcade3D
+    export class Model3D {
+        _parts: Part3D[]
+        _smooth: Smooth3D[]
+        constructor() {
+            this._parts = []
+            this._smooth = []
+        }
+
+        //% block="add part $part to $this(model)" blockId=arcade3d_model_add_part
+        //% part.shadow=variables_get part.defl=part
+        //% group="Models" weight=90
+        addPart(part: Part3D) {
+            if (part && this._parts.indexOf(part) < 0) this._parts.push(part)
+        }
+
+        //% block="add smooth shape $shape to $this(model)" blockId=arcade3d_model_add_smooth
+        //% shape.shadow=variables_get shape.defl=shape
+        //% group="Models" weight=89
+        addSmooth(shape: Smooth3D) {
+            if (shape && this._smooth.indexOf(shape) < 0) this._smooth.push(shape)
+        }
+
+        /** Everything in it moves by this many blocks. */
+        //% block="move $this(model) by x $x y $y z $z" blockId=arcade3d_model_move
+        //% inlineInputMode=inline
+        //% group="Models" weight=85
+        move(x: number, y: number, z: number) {
+            for (const p of this._parts) p.move(x, y, z)
+            for (const s of this._smooth) s.move(x, y, z)
+        }
+
+        /** Its lowest corner goes here; everything keeps its place inside the model. */
+        //% block="put $this(model) at x $x y $y z $z" blockId=arcade3d_model_place
+        //% inlineInputMode=inline
+        //% group="Models" weight=84
+        place(x: number, y: number, z: number) {
+            const c = this._corner()
+            this.move(Math.floor(x) - c[0], Math.floor(y) - c[1], Math.floor(z) - c[2])
+        }
+
+        /** A new model that looks the same, with its lowest corner here. */
+        //% block="copy of $this(model) at x $x y $y z $z" blockId=arcade3d_model_copy
+        //% blockSetVariable=model2 inlineInputMode=inline
+        //% group="Models" weight=83
+        copyTo(x: number, y: number, z: number): Model3D {
+            const c = this._corner()
+            const dx = Math.floor(x) - c[0], dy = Math.floor(y) - c[1], dz = Math.floor(z) - c[2]
+            const m = new Model3D()
+            for (const p of this._parts) m.addPart(p.copyTo(p.x + dx, p.y + dy, p.z + dz))
+            for (const s of this._smooth) m.addSmooth(s.copyTo(s.x + dx, s.y + dy, s.z + dz))
+            return m
+        }
+
+        //% block="paint $this(model) with $material" blockId=arcade3d_model_paint
+        //% material.shadow=arcade3d_material
+        //% group="Models" weight=82
+        paint(material: number) {
+            for (const p of this._parts) p.paint(material)
+            for (const s of this._smooth) s.paint(material)
+        }
+
+        //% block="remove $this(model)" blockId=arcade3d_model_remove
+        //% group="Models" weight=81
+        remove() {
+            for (const p of this._parts) p.remove()
+            for (const s of this._smooth) s.remove()
+            this._parts = []
+            this._smooth = []
+        }
+
+        // The lowest corner of everything in it
+        _corner(): number[] {
+            let x = 1000000, y = 1000000, z = 1000000
+            for (const p of this._parts) { x = Math.min(x, p.x); y = Math.min(y, p.y); z = Math.min(z, p.z) }
+            for (const s of this._smooth) { x = Math.min(x, s.x); y = Math.min(y, s.y); z = Math.min(z, s.z) }
+            return x == 1000000 ? [0, 0, 0] : [Math.floor(x), Math.floor(y), Math.floor(z)]
+        }
+    }
+
+    /** An empty model. Add parts and smooth shapes to it. */
+    //% block="new empty model" blockId=arcade3d_new_model blockSetVariable=model
+    //% group="Models" weight=100
+    export function createModel(): Model3D {
+        return new Model3D()
     }
 }
