@@ -6,8 +6,93 @@
  *   on instead of black, so borders look smooth (block "3D outline style")
  * - Any pixel size: "3D pixel size" draws 1x1, 2x2, 3x3 or 4x4 pixels, so a
  *   big screen (640x480) can still run fast
- 
- 
+ *
+ * 0.13.0:
+ * - Shadows and corners are easier to see: cast shadows can be darker
+ *   than faces that just look away from the sun, and deep corners get
+ *   two shades darker
+ * - Lighting blocks with sliders: sun brightness, ambient light, shadow
+ *   darkness and corner darkness; where the sun is (direction and height);
+ *   and ready-made light: day, morning, evening, night, cave, studio
+ * - A picture quality slider from 1 (fastest) to 5 (best)
+ *
+ * 0.12.0: better pictures
+ * - 3D colors: a palette made for 3D (real dark greens, browns, stone
+ *   greys and a soft sky), switched on by "start 3D game". The block
+ *   "3D colors classic" brings back the normal Arcade colours.
+ * - Soft corner shadows (ambient occlusion): corners, the foot of walls
+ *   and the places where things touch the ground get darker, softly
+ * - Smooth light on round shapes: balls, domes, cylinders and cones fade
+ *   from light to dark instead of showing their flat faces
+ * - A calmer sky: solid at the top and at the horizon, with a fine blend
+ *   in between
+ *
+ * 0.11.0:
+ * - The look: a sky that fades to the horizon, fog, smooth shading and
+ *   outline edges (all on after "start 3D game", each with its own block)
+ * - Any screen size: set 320x240 with userconfig and the 3D world is sharper
+ * - Smooth shapes: ramps, roofs, pyramids, balls, cylinders, cones and
+ *   domes with real slopes and curves, solid to stand on
+ * - Models: group parts and smooth shapes, then move, copy, paint or
+ *   remove them together
+ * - Faster: chunks found through buckets, 1 byte per block, whole-number
+ *   depth, nothing drawn again while nothing moves, view distance
+ * - Fixes: the easy player no longer takes over your own camera; clearing
+ *   the world also forgets parts, shapes and the tilemap build; problems
+ *   are shown in plain words
+ *
+ * 0.10.0:
+ * - Easy blocks: start a 3D game, a player that walks, levels from a picture,
+ *   and 3D enemies, all with simple blocks
+ * - Pick materials from a menu instead of by number
+ * - Textures use a material's own shades, if it has them
+ * - Parts: build with houses, stairs, towers, trees and big blocks
+ * - Tilemaps: a whole level from one tilemap, with parts and enemies on tiles
+ * - Renders more than 2 times faster, without holes between blocks
+ * - The easy blocks can draw things into the 3D world
+ *
+ * 0.9.1:
+ * - Render box: draw only the blocks inside a box, so one world can hold
+ *   separate scenes (e.g. a hidden workbench next to the player's area)
+ *
+ * 0.9.0:
+ * - Tilemap building: turn the current tilemap into a 3D world. Tiles
+ *   become columns of blocks (a material, or textured with the tile's
+ *   own art), walls and an optional floor are filled in, and the 3D
+ *   world can follow tile changes and level switches automatically
+ * - Shaded tile art: textured faces turned away from the sun get a
+ *   dithered shadow so tile-art blocks still look 3D
+ * - Camera helpers to follow a sprite through the 3D tilemap
+ *
+ * 0.8.0 (optimised):
+ * - Rasterizer steps edge functions incrementally (no per-pixel calls
+ *   or divisions)
+ * - Greedy meshes are cached per chunk; only chunks whose blocks
+ *   changed (and touching neighbours) are re-meshed
+ * - Faster block reads while meshing, no per-slice allocations
+ * - Shade ramps: give a material its own light-to-dark palette
+ *   colours instead of "base colour minus 1, 2, 3"
+ * - Ordered dithering between ramp colours for smooth shading
+ * - drawnBounds(): screen rectangle that the last render drew into
+ * Reusable XYZ voxel engine for MakeCode Arcade
+ *
+ * Features:
+ * - XYZ voxel storage
+ * - Greedy meshing
+ * - Triangle rasterization
+ * - Perspective projection
+ * - Depth buffer
+ * - Camera controls
+ * - Material colors
+ * - Procedural textures
+ * - Ambient and directional lighting
+ * - Voxel shadow checks
+ * - 2D / 3D rendering mode
+ */
+
+//% color="#3978B9" weight=100 icon="\uf1b2" block="3DArcade"
+//% groups='["Easy start", "Player", "Enemies and things", "Events", "Build your own", "Parts", "Smooth shapes", "Models", "World", "Look", "Speed and problems", "Camera", "Lighting", "Materials", "Textures", "Rendering", "Tilemap", "Engine", "Physics", "Information"]'
+namespace Arcade3D {
 
     // ==================================================
     // ENUMS
