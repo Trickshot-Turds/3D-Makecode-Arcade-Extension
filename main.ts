@@ -1,5 +1,25 @@
 /**
- * 3DArcade 0.11.0 - extension source only
+ * 3DArcade 0.13.0 - extension source only
+ *
+ * 0.13.0:
+ * - Shadows and corners are easier to see: cast shadows can be darker
+ *   than faces that just look away from the sun, and deep corners get
+ *   two shades darker
+ * - Lighting blocks with sliders: sun brightness, ambient light, shadow
+ *   darkness and corner darkness; where the sun is (direction and height);
+ *   and ready-made light: day, morning, evening, night, cave, studio
+ * - A picture quality slider from 1 (fastest) to 5 (best)
+ *
+ * 0.12.0: better pictures
+ * - 3D colors: a palette made for 3D (real dark greens, browns, stone
+ *   greys and a soft sky), switched on by "start 3D game". The block
+ *   "3D colors classic" brings back the normal Arcade colours.
+ * - Soft corner shadows (ambient occlusion): corners, the foot of walls
+ *   and the places where things touch the ground get darker, softly
+ * - Smooth light on round shapes: balls, domes, cylinders and cones fade
+ *   from light to dark instead of showing their flat faces
+ * - A calmer sky: solid at the top and at the horizon, with a fine blend
+ *   in between
  *
  * 0.11.0:
  * - The look: a sky that fades to the horizon, fog, smooth shading and
@@ -150,6 +170,41 @@ namespace Arcade3D {
     let FOCAL_LENGTH = SCREEN_W / 2
     const NEAR_PLANE = 0.2
 
+    // ==================================================
+    // COLOURS
+    // ==================================================
+    // The 15 colours keep their place (green stays green, red stays red),
+    // but in the 3D colours they are softer and there are real dark shades:
+    // 6 is dark green instead of teal, 10 a deep forest green, 11 and 12 greys,
+    // 14 a wood brown and 15 an almost-black for the outlines.
+    const PALETTE_3D = hex`000000f4f1e6d44c3ef0a693e08b3ef2d468418c3e7cc54f2f5fa88ecaef2e52389b9991504c5dd8ccb68b5b3520202a`
+    const PALETTE_CLASSIC = hex`000000ffffffff2121ff93c4ff8135fff609249ca378dc52003fad87f2ff8e2ec4a4839f5c406ce5cdc4a5463d000000`
+    // what each colour looks like a step darker
+    const DARK_3D = [0, 13, 14, 2, 14, 4, 10, 6, 12, 8, 15, 12, 15, 11, 12, 15]
+    const DARK_CLASSIC = [0, 13, 14, 10, 14, 4, 8, 6, 12, 8, 12, 12, 15, 11, 12, 15]
+    export let darkOf = DARK_CLASSIC
+    let colors3D = false
+
+    /**
+     * Colours made for 3D (soft greens, browns, greys and sky), or the
+     * classic Arcade colours. This changes the colours of the whole game,
+     * sprites too. "start 3D game" switches the 3D colours on.
+     */
+    //% block="3D colors $kind" blockId=arcade3d_colors
+    //% group="Look" weight=110
+    export function setColors(kind: Colors3D) {
+        colors3D = kind == Colors3D.Nature
+        darkOf = colors3D ? DARK_3D : DARK_CLASSIC
+        image.setPalette(colors3D ? PALETTE_3D : PALETTE_CLASSIC)
+        lightVersion++
+        changed = true
+    }
+
+    /** The colour one step darker, in the colours in use. */
+    export function darkerColor(color: number): number {
+        return darkOf[color & 15]
+    }
+
     let mode = RenderMode.TwoD
     let running = false
     let updateInstalled = false
@@ -162,7 +217,7 @@ namespace Arcade3D {
         z: number
         cells: Buffer       // material slot of each block: one byte, not a 4-byte number
         count: number
-        mesh: number[]      // cached greedy rectangles, 9 numbers each
+        mesh: number[]      // cached greedy rectangles, 10 numbers each
         looks: number[]     // the colours of the rectangles, 8 numbers each
         lookVersion: number
         dirty: boolean      // blocks changed since the mesh was built
@@ -583,6 +638,10 @@ namespace Arcade3D {
     // which face each pixel shows (for the outlines), one byte per pixel
     let faceIds: Buffer = null
     let faceId = 1
+    // soft corner shadows: how strong (0 = off), and how dark a corner is
+    // with 0, 1, 2 or 3 blocks touching it (like in Minecraft)
+    let cornerShade = 0
+    const AO_AMOUNT = [0, 0.22, 0.4, 0.58]
     // fog: far things fade into the sky colour
     let fogOn = false
     let fogNear = 16
@@ -590,6 +649,9 @@ namespace Arcade3D {
     let fogColor = 1
     // 0: no fog on this face, 1: fog changes across it (pixel by pixel)
     let fogMode = 0
+    // smooth light: the brightness of each corner is carried in u, and every
+    // pixel picks its colour from the material's shades (null: off)
+    let smoothRamp: number[] = null
     // sky: a smooth gradient from the top to the horizon
     let skyOn = false
     let skyTop = 9
@@ -610,6 +672,9 @@ namespace Arcade3D {
     let sunY = 0.8
     let sunZ = -0.4
     let shadowsEnabled = true
+    // how much darker a cast shadow is than a face that only looks away
+    // from the sun (0: the same, 0.9: almost black)
+    let shadowDark = 0.5
 
     // Current texture used by the rasterizer
     let activeTexture = TextureStyle.Solid
@@ -1229,9 +1294,14 @@ namespace Arcade3D {
 
     // corners in the world: x, y, z, u, v
     let cX = [0, 0, 0, 0], cY = [0, 0, 0, 0], cZ = [0, 0, 0, 0], cU = [0, 0, 0, 0], cV = [0, 0, 0, 0]
+    // how dark each corner is (soft corner shadows), used when aoFace is on
+    let cW = [0, 0, 0, 0]
+    let aoFace = false
+    // pictures in a deep shadow: this share of pixels is one shade darker
+    let dimMix = 0
     // corners as the camera sees them, and after cutting
     let eX = [0, 0, 0, 0], eY = [0, 0, 0, 0], eZ = [0, 0, 0, 0]
-    let sX = [0, 0, 0, 0, 0, 0], sY = [0, 0, 0, 0, 0, 0], sI = [0, 0, 0, 0, 0, 0], sU = [0, 0, 0, 0, 0, 0], sV = [0, 0, 0, 0, 0, 0]
+    let sX = [0, 0, 0, 0, 0, 0], sY = [0, 0, 0, 0, 0, 0], sI = [0, 0, 0, 0, 0, 0], sU = [0, 0, 0, 0, 0, 0], sV = [0, 0, 0, 0, 0, 0], sW = [0, 0, 0, 0, 0, 0]
     let spanL: number[] = []
     let spanR: number[] = []
     for (let i = 0; i < SCREEN_H; i++) {
@@ -1261,6 +1331,7 @@ namespace Arcade3D {
             if (zmin >= fogFar) {
                 if (!cutout) {
                     activeTile = null
+                    smoothRamp = null
                     color = fogColor
                     shadeMix = 0
                     activeTexture = TextureStyle.Solid
@@ -1280,6 +1351,7 @@ namespace Arcade3D {
                 sI[n] = iz
                 sU[n] = (cU[k] + (cU[i] - cU[k]) * t) * iz
                 sV[n] = (cV[k] + (cV[i] - cV[k]) * t) * iz
+                sW[n] = (cW[k] + (cW[i] - cW[k]) * t) * iz
                 n++
             }
             if (zb >= NEAR_PLANE) {
@@ -1289,6 +1361,7 @@ namespace Arcade3D {
                 sI[n] = iz
                 sU[n] = cU[i] * iz
                 sV[n] = cV[i] * iz
+                sW[n] = cW[i] * iz
                 n++
             }
         }
@@ -1358,7 +1431,10 @@ namespace Arcade3D {
         let plain = activeTexture == TextureStyle.Solid && !activeTile
         let ids = outlineOn ? faceIds : null
         let fid = faceId
-        if (plain && shadeMix <= 0 && fogMode == 0) {
+        let ramp = smoothRamp
+        let ao = aoFace
+        let dim = plain ? 0 : dimMix
+        if (plain && shadeMix <= 0 && fogMode == 0 && !ramp && !ao) {
             for (let y = top; y <= low; y++) {
                 let l = Math.ceil(spanL[y] - 0.5 - SEAM), r = Math.floor(spanR[y] - 0.5 + SEAM)
                 if (l < 0) l = 0
@@ -1398,6 +1474,14 @@ namespace Arcade3D {
         qb = sV[best + 1] - sV[0]
         let vx = (qa * by - qb * ay) / det, vy = (ax * qb - bx * qa) / det
         let vc = sV[0] - vx * ox - vy * oy
+        let wx = 0, wy = 0, wc = 0
+        if (ao) {
+            qa = sW[best] - sW[0]
+            qb = sW[best + 1] - sW[0]
+            wx = (qa * by - qb * ay) / det
+            wy = (ax * qb - bx * qa) / det
+            wc = sW[0] - wx * ox - wy * oy
+        }
         let mix = plain ? shadeMix : 0
         let fogging = fogMode == 1
         let fogSpan = DEPTH_SCALE / (fogFar - fogNear)
@@ -1414,6 +1498,7 @@ namespace Arcade3D {
             let z = Math.round(iz * (DEPTH_SCALE * DEPTH_FIX))
             let uz = ux * (l + 0.5) + uy * (y + 0.5) + uc
             let vz = vx * (l + 0.5) + vy * (y + 0.5) + vc
+            let wz = wx * (l + 0.5) + wy * (y + 0.5) + wc
             let row = (y & 3) << 2
             for (let x = l; x <= r; x++) {
                 let q = z >> 6
@@ -1428,11 +1513,29 @@ namespace Arcade3D {
                             if (u > 0) col = u
                             if (dark > 0) if (BAYER[row + (x & 3)] < dark) col = artShadow
                         }
+                    } else if (ramp) {
+                        // brightness here, then the two nearest shades, dithered
+                        let pos = (0.85 - uz / iz) * 2 * (ramp.length - 1)
+                        if (pos < 0) pos = 0
+                        let low = Math.floor(pos)
+                        if (low >= ramp.length - 1) col = ramp[ramp.length - 1]
+                        else col = BAYER[row + (x & 3)] < pos - low ? ramp[low + 1] : ramp[low]
                     } else if (plain) {
                         if (BAYER[row + (x & 3)] < mix) col = shadeAlt
                     } else {
                         col = texturePixel(color, uz / iz, vz / iz)
                         if (dark > 0) if (BAYER[row + (x & 3)] < dark) col = artShadow
+                    }
+                    // a picture in a deep shadow
+                    if (dim > 0 && col > 0 && BAYER[row + (x & 3)] < dim) col = darkOf[col]
+                    // soft corner shadow: one shade darker, more often near the corner
+                    // (it fades out quickly away from the corner, so it stays in the crease)
+                    if (ao && col > 0) {
+                        const shadeAmount = (wz / iz - 0.1) * 1.5
+                        const t = BAYER[row + (x & 3)]
+                        // deep in a corner: two shades darker
+                        if (t < shadeAmount - 0.75) col = darkOf[darkOf[col]]
+                        else if (t < shadeAmount) col = darkOf[col]
                     }
                     if (col > 0) {
                         // fog thickens with distance: (distance - near) / (far - near)
@@ -1448,6 +1551,7 @@ namespace Arcade3D {
                 iz += ix
                 uz += ux
                 vz += vx
+                wz += wx
             }
         }
     }
@@ -1505,7 +1609,7 @@ namespace Arcade3D {
      * pointing out, length 1). Faces with the same group number get no
      * outline between them.
      */
-    export function paintShaded(p: number[], corners: number, material: number, nx: number, ny: number, nz: number, group: number) {
+    export function paintShaded(p: number[], corners: number, material: number, nx: number, ny: number, nz: number, group: number, normals?: number[]) {
         for (let i = 0; i < 4; i++) {
             let k = i < corners ? i : corners - 1
             cX[i] = p[k * 3]
@@ -1522,7 +1626,7 @@ namespace Arcade3D {
             // a shadow from the blocks? look from just outside the middle of the face
             let mx = 0, my = 0, mz = 0
             for (let i = 0; i < corners; i++) { mx += cX[i]; my += cY[i]; mz += cZ[i] }
-            if (isVoxelShadowed(mx / corners + nx * 0.6, my / corners + ny * 0.6, mz / corners + nz * 0.6)) brightness = ambientLight
+            if (isVoxelShadowed(mx / corners + nx * 0.6, my / corners + ny * 0.6, mz / corners + nz * 0.6)) brightness = ambientLight * (1 - shadowDark)
         }
         let color = colorForLight(material, clamp(brightness, 0.1, 1))
         activeTexture = TextureStyle.Solid
@@ -1530,7 +1634,32 @@ namespace Arcade3D {
         artMix = 0
         cutout = false
         faceId = 1 + (group * 37) % 254
+        // smooth light: every corner has its own direction, so its own light
+        let ramp = materialRamps[slot(material)]
+        if (normals && ramp && ramp.length > 1 && smoothLight) {
+            let shadowed = brightness < ambientLight + 0.0001 && direct > 0
+            for (let i = 0; i < 4; i++) {
+                let k = i < corners ? i : corners - 1
+                let d2 = shadowed ? 0 : Math.max(0, normals[k * 3] * sunX + normals[k * 3 + 1] * sunY + normals[k * 3 + 2] * sunZ)
+                cU[i] = clamp(shadowed ? brightness : ambientLight + d2 * directionalStrength, 0.05, 1)
+            }
+            smoothRamp = ramp
+            shadeMix = 0
+            fillQuad(color)
+            smoothRamp = null
+            return
+        }
         fillQuad(color)
+    }
+
+    let smoothLight = true
+    /** Round shapes fade smoothly from light to dark (instead of flat faces). */
+    //% block="3D smooth light on round shapes $on" blockId=arcade3d_smooth_light
+    //% on.shadow=toggleOnOff on.defl=true
+    //% group="Look" weight=91
+    export function setSmoothLight(on: boolean) {
+        smoothLight = on
+        changed = true
     }
 
     /** A picture on a face. The corners start at the top left and go clockwise. */
@@ -1634,7 +1763,7 @@ namespace Arcade3D {
             direct * directionalStrength
 
         if (direct > 0 && (knownShadow < 0 ? isVoxelShadowed(x, y, z) : knownShadow == 1)) {
-            brightness = ambientLight
+            brightness = ambientLight * (1 - shadowDark)
         }
 
         brightness = clamp(brightness, 0.1, 1)
@@ -1749,7 +1878,8 @@ namespace Arcade3D {
         for (let z = -1; z < 9; z++) {
             for (let y = -1; y < 9; y++) {
                 let inside = z >= 0 && z < 8 && y >= 0 && y < 8
-                let edge = (z < 0 || z > 7) && (y < 0 || y > 7)
+                // (the far edges are only needed for the soft corner shadows)
+                let edge = cornerShade <= 0 && (z < 0 || z > 7) && (y < 0 || y > 7)
                 for (let x = -1; x < 9; x++) {
                     if (edge) pad[i] = 0
                     else if (inside && x >= 0 && x < 8) pad[i] = ids[cells[x + 8 * y + 64 * z]]
@@ -1942,7 +2072,8 @@ namespace Arcade3D {
                     let face = pad[at]
                     if (face == INSIDE) face = AIR
                     if (face != AIR) {
-                        let next = pad[at + sign * strideN]
+                        let front = at + sign * strideN
+                        let next = pad[front]
                         if (next != AIR && next != INSIDE) face = AIR
                         else {
                             any = true
@@ -1951,6 +2082,18 @@ namespace Arcade3D {
                             if (sunny) {
                                 let a = slice + sign * 0.01, b = u + uMin + 0.5, c = v + vMin + 0.5
                                 if (axis == 0 ? isVoxelShadowed(a, b, c) : (axis == 1 ? isVoxelShadowed(c, a, b) : isVoxelShadowed(b, c, a))) face++
+                            }
+                            // soft corner shadows: blocks in front of the face
+                            // next to each corner (sides and the diagonal)
+                            face *= 256
+                            if (cornerShade > 0) {
+                                let su = pad[front - strideU] != AIR ? 1 : 0, au = pad[front + strideU] != AIR ? 1 : 0
+                                let sv = pad[front - strideV] != AIR ? 1 : 0, av = pad[front + strideV] != AIR ? 1 : 0
+                                let l0 = su && sv ? 3 : su + sv + (pad[front - strideU - strideV] != AIR ? 1 : 0)
+                                let l1 = au && sv ? 3 : au + sv + (pad[front + strideU - strideV] != AIR ? 1 : 0)
+                                let l2 = au && av ? 3 : au + av + (pad[front + strideU + strideV] != AIR ? 1 : 0)
+                                let l3 = su && av ? 3 : su + av + (pad[front - strideU + strideV] != AIR ? 1 : 0)
+                                face += l0 | (l1 << 2) | (l2 << 4) | (l3 << 6)
                             }
                         }
                     }
@@ -2031,8 +2174,9 @@ namespace Arcade3D {
                     out.push(v + vMin)
                     out.push(rectangleWidth)
                     out.push(rectangleHeight)
-                    out.push(material >> 1)
-                    out.push(exactShadows ? material & 1 : -1)
+                    out.push(material >> 9)
+                    out.push(exactShadows ? (material >> 8) & 1 : -1)
+                    out.push(material & 255)
                 }
             }
         }
@@ -2066,12 +2210,12 @@ namespace Arcade3D {
             if (p.lookVersion != lightVersion) {
                 p.lookVersion = lightVersion
                 p.looks = []
-                for (let i = 0; i < m.length; i += 9) lookAt(m, i, p.looks)
+                for (let i = 0; i < m.length; i += 10) lookAt(m, i, p.looks)
             }
             let look = p.looks
-            let k = -8
-            for (let i = 0; i < m.length; i += 9) {
-                k += 8
+            let k = -9
+            for (let i = 0; i < m.length; i += 10) {
+                k += 9
                 let axis = m[i]
                 let plane = m[i + 2]
                 if (((axis == 0 ? cameraX : (axis == 1 ? cameraY : cameraZ)) - plane) * m[i + 1] <= 0) continue
@@ -2087,6 +2231,7 @@ namespace Arcade3D {
                 texDark = look[k + 5]
                 texDark2 = look[k + 6]
                 texLight = look[k + 7]
+                dimMix = look[k + 8]
                 faceId = 1 + ((axis * 2 + (m[i + 1] > 0 ? 1 : 0)) * 41 + s * 7) % 254
                 if (axis == 0) {
                     cX[0] = plane; cX[1] = plane; cX[2] = plane; cX[3] = plane
@@ -2107,7 +2252,18 @@ namespace Arcade3D {
                     cU[0] = u; cU[1] = u2; cU[2] = u2; cU[3] = u
                     cV[0] = -v; cV[1] = -v; cV[2] = -v2; cV[3] = -v2
                 }
-                fillQuad(look[k])
+                // soft corner shadows: how dark each corner is
+                let sig = m[i + 9]
+                if (sig) {
+                    cW[0] = AO_AMOUNT[sig & 3]
+                    cW[1] = AO_AMOUNT[(sig >> 2) & 3]
+                    cW[2] = AO_AMOUNT[(sig >> 4) & 3]
+                    cW[3] = AO_AMOUNT[(sig >> 6) & 3]
+                    aoFace = true
+                    fillQuad(look[k])
+                    aoFace = false
+                } else fillQuad(look[k])
+                dimMix = 0
             }
         }
     }
@@ -2129,6 +2285,8 @@ namespace Arcade3D {
         out.push(texDark)
         out.push(texDark2)
         out.push(texLight)
+        // pictures in a deep shadow get darker still (shadow darkness)
+        out.push(clamp((0.3 - lastBrightness) / 0.22, 0, 1))
     }
 
     //% block="change rendering to $newMode"
@@ -2181,16 +2339,39 @@ namespace Arcade3D {
             return
         }
         let horizon = SCREEN_H / 2 + Math.tan(cameraPitch) * zoom
-        let span = SCREEN_H * 0.9
+        // solid near the horizon and high up; a fine blend only in between
+        let span = SCREEN_H * 0.45
         for (let y = 0; y < SCREEN_H; y++) {
-            let t = (horizon - y) / span
-            if (t <= 0.04) framebuffer.fillRect(0, y, SCREEN_W, 1, skyLow)
-            else if (t >= 0.96) framebuffer.fillRect(0, y, SCREEN_W, 1, skyTop)
+            let t = ((horizon - y) / span - 0.12) / 0.88
+            if (t <= 0.03) framebuffer.fillRect(0, y, SCREEN_W, 1, skyLow)
+            else if (t >= 0.97) framebuffer.fillRect(0, y, SCREEN_W, 1, skyTop)
             else {
                 let row = (y & 3) << 2
                 for (let x = 0; x < SCREEN_W; x++) framebuffer.setPixel(x, y, BAYER[row + (x & 3)] < t ? skyTop : skyLow)
             }
         }
+    }
+
+    /**
+     * Soft shadows in corners, at the foot of walls and where things touch
+     * the ground. Strength 0 to 10 (0 switches them off).
+     */
+    //% block="3D soft corner shadows $on || strength $strength" blockId=arcade3d_corner_shadows
+    //% on.shadow=toggleOnOff on.defl=true strength.defl=5
+    //% group="Look" weight=92
+    export function setCornerShadows(on: boolean, strength?: number) {
+        if (strength == undefined) strength = 5
+        const before = cornerShade > 0
+        cornerShade = on ? clamp(strength, 0, 10) : 0
+        // how dark a corner gets with 1, 2 or 3 blocks next to it
+        // (above 1 the deepest corners become two shades darker)
+        const k = cornerShade / 5
+        AO_AMOUNT[1] = Math.min(1.1, 0.24 * k)
+        AO_AMOUNT[2] = Math.min(1.3, 0.44 * k)
+        AO_AMOUNT[3] = Math.min(1.5, 0.64 * k)
+        // switching on or off: the faces have to be cut up differently
+        if (before != cornerShade > 0) for (let p of chunks) p.dirty = true
+        changed = true
     }
 
     // Dark lines where two faces meet, and around everything. A pixel gets a
@@ -2280,6 +2461,99 @@ namespace Arcade3D {
         outlineColor = clamp(Math.floor(color), 1, 15)
         faceIds = null
         changed = true
+    }
+
+    // ==================================================
+    // LIGHT AND QUALITY, WITH SLIDERS
+    // ==================================================
+
+    /**
+     * How the 3D world is lit, in percent. Sun: how bright the sunny sides
+     * are. Ambient: the light everywhere (the shaded sides). Shadows: how much
+     * darker a shadow on the ground is. Corners: how dark corners and the foot
+     * of walls get.
+     */
+    //% block="set 3D light: sun $sun ambient $ambient shadows $shadows corners $corners"
+    //% blockId=arcade3d_light_sliders
+    //% sun.min=0 sun.max=100 sun.defl=65
+    //% ambient.min=0 ambient.max=100 ambient.defl=40
+    //% shadows.min=0 shadows.max=100 shadows.defl=55
+    //% corners.min=0 corners.max=100 corners.defl=60
+    //% inlineInputMode=inline
+    //% group="Look" weight=108
+    export function setLight(sun: number, ambient: number, shadows: number, corners: number) {
+        setDirectionalLightStrength(clamp(sun, 0, 100) / 100)
+        setAmbientLight(clamp(ambient, 0, 100) / 100)
+        setShadowDarkness(shadows)
+        setCornerShadows(corners > 0, clamp(corners, 0, 100) / 10)
+    }
+
+    /** How much darker a shadow on the ground is, in percent (0: no darker than shaded sides). */
+    //% block="3D shadow darkness $percent" blockId=arcade3d_shadow_darkness
+    //% percent.min=0 percent.max=100 percent.defl=55
+    //% group="Look" weight=106
+    export function setShadowDarkness(percent: number) {
+        shadowDark = clamp(percent, 0, 100) / 100 * 0.9
+        lightVersion++
+        changed = true
+    }
+
+    /**
+     * Where the sun is. Direction: 0 is in front (z), 90 to the right (x),
+     * like the player's direction. Height: 5 is low at the horizon (long
+     * shadows), 90 straight up (short shadows).
+     */
+    //% block="3D sun from $direction ° at height $height °" blockId=arcade3d_sun_place
+    //% direction.min=0 direction.max=359 direction.defl=220
+    //% height.min=5 height.max=90 height.defl=55
+    //% group="Look" weight=107
+    export function setSun(direction: number, height: number) {
+        const a = direction * Math.PI / 180
+        const h = clamp(height, 1, 90) * Math.PI / 180
+        setSunDirection(Math.sin(a) * Math.cos(h), Math.sin(h), Math.cos(a) * Math.cos(h))
+    }
+
+    /** Ready-made light, sky colours included. */
+    //% block="3D light like $kind" blockId=arcade3d_light_preset
+    //% group="Look" weight=109
+    export function setLightPreset(kind: Light3D) {
+        if (kind == Light3D.Day) { setSun(220, 55); setLight(65, 40, 55, 60); setSky(9, 1) }
+        else if (kind == Light3D.Morning) { setSun(90, 18); setLight(75, 35, 65, 60); setSky(9, 3) }
+        else if (kind == Light3D.Evening) { setSun(270, 12); setLight(70, 30, 70, 65); setSky(8, 4) }
+        else if (kind == Light3D.Night) { setSun(160, 40); setLight(30, 18, 60, 70); setSky(15, 8) }
+        else if (kind == Light3D.Cave) { setSun(0, 90); setLight(0, 40, 0, 90); setSky(15, 12) }
+        else { setSun(200, 60); setLight(45, 60, 35, 50); setSky(1, 13) }
+        if (fogOn) fogColor = skyLow
+    }
+
+    let quality = 4
+    /**
+     * Picture quality from 1 (fastest) to 5 (best).
+     * 1: big pixels, nothing extra. 2: big pixels with outlines, corners and
+     * smooth light. 3: every pixel. 4: and shadows that follow every block
+     * (what "start 3D game" uses). 5: and you see further, with stronger corners.
+     */
+    //% block="3D picture quality $level" blockId=arcade3d_quality_slider
+    //% level.min=1 level.max=5 level.defl=4
+    //% group="Look" weight=111
+    export function setQuality(level: number) {
+        quality = clamp(Math.round(level), 1, 5)
+        setGraphics(quality <= 2 ? Quality3D.Fast : Quality3D.Sharp)
+        setOutlines(quality >= 2, outlineColor)
+        setCornerShadows(quality >= 2, quality == 5 ? 7 : 6)
+        setSmoothLight(quality >= 2)
+        setDithering(quality >= 2)
+        setExactShadows(quality >= 4)
+        // fog starts far enough that nearby things stay clear
+        const near = [20, 20, 20, 18, 26][quality - 1]
+        const far = [28, 34, 40, 44, 64][quality - 1]
+        viewFar = 0
+        setFog(fogOn || quality >= 1, near, far)
+    }
+
+    /** The picture quality in use (1 to 5). */
+    export function pictureQuality(): number {
+        return quality
     }
 
     // ==================================================
@@ -2673,6 +2947,28 @@ namespace Arcade3D {
  * Directions are in degrees: 0 = forward (z), 90 = right (x).
  */
 
+enum Light3D {
+    //% block="day"
+    Day,
+    //% block="morning"
+    Morning,
+    //% block="evening"
+    Evening,
+    //% block="night"
+    Night,
+    //% block="cave"
+    Cave,
+    //% block="studio"
+    Studio
+}
+
+enum Colors3D {
+    //% block="made for 3D"
+    Nature,
+    //% block="classic Arcade"
+    Classic
+}
+
 enum Block3D {
     //% block="grass"
     Grass = 1,
@@ -2739,7 +3035,7 @@ namespace Arcade3D {
     // ==================================================
 
     // What each of the 15 colors looks like in the shadow
-    const SHADOW = [0, 13, 14, 10, 14, 4, 8, 6, 12, 8, 12, 12, 15, 11, 12, 15]
+    // (the darker colours follow the palette in use: see "3D colors")
     // Colors from a picture become materials 101 to 115
     const COLOR_MATERIAL = 100
 
@@ -2749,7 +3045,7 @@ namespace Arcade3D {
         setMaterialShades(STONE, [13, 13, 11, 12])
         setMaterialShades(SAND, [5, 13, 4, 14])
         setMaterialShades(WOOD, [4, 4, 14, 15])
-        setMaterialShades(LEAVES, [7, 6, 6, 12])
+        setMaterialShades(LEAVES, [7, 6, 6, 6])
         setMaterialShades(WATER, [8, 8, 12, 12])
         setMaterialShades(BRICK, [2, 2, 14, 15])
         setMaterialShades(GLASS, [1, 9, 9, 6])
@@ -2766,14 +3062,14 @@ namespace Arcade3D {
         setPicture(STONE, rows(13, 11, 8))
         setPicture(BRICK, rows(2, 14, 4))
         setPicture(WOOD, rows(4, 14, 16))
-        for (let c = 1; c < 16; c++) setMaterialShades(COLOR_MATERIAL + c, [c, c, SHADOW[c], SHADOW[SHADOW[c]]])
+        for (let c = 1; c < 16; c++) setMaterialShades(COLOR_MATERIAL + c, [c, c, darkOf[c], darkOf[darkOf[c]]])
     }
 
     // Gives a material a picture, and makes the dark one for the shadow
     function setPicture(material: number, picture: Image) {
         const dark = picture.clone()
         for (let x = 0; x < dark.width; x++) {
-            for (let y = 0; y < dark.height; y++) dark.setPixel(x, y, SHADOW[picture.getPixel(x, y)])
+            for (let y = 0; y < dark.height; y++) dark.setPixel(x, y, darkOf[picture.getPixel(x, y)])
         }
         setPictures(material, picture, dark)
     }
@@ -2835,11 +3131,14 @@ namespace Arcade3D {
     //% group="Easy start" weight=100
     export function startGame(sky: number) {
         createWorld()
+        // colours made for 3D first: the shaded pictures are made from them
+        setColors(Colors3D.Nature)
         niceColors()
         scene.setBackgroundColor(sky)
         setAmbientLight(0.4)
         setDirectionalLightStrength(0.65)
         setSunDirection(-0.4, 0.85, -0.5)
+        setShadowDarkness(55)
         setFrameTime(0)
         setExactShadows(true)
         // the look: smooth shading, a sky that fades to the horizon, fog, outlines
@@ -2847,6 +3146,7 @@ namespace Arcade3D {
         setSky(sky, sky == 1 ? 9 : 1)
         setFog(true, 18, 44)
         setOutlines(true, 15)
+        setCornerShadows(true, 6)
         clearThings()
         forgetParts()
         if (!started) {
@@ -2930,7 +3230,7 @@ namespace Arcade3D {
         for (let x = 0; x < picture.width; x++) for (let y = 0; y < picture.height; y++) count[picture.getPixel(x, y)]++
         let main = 1
         for (let c = 2; c < 16; c++) if (count[c] > count[main]) main = c
-        setMaterialShades(id, [main, main, SHADOW[main], SHADOW[SHADOW[main]]])
+        setMaterialShades(id, [main, main, darkOf[main], darkOf[darkOf[main]]])
         setPicture(id, picture)
         tilePictures.push(picture)
         tileMaterials.push(id)
@@ -2939,7 +3239,7 @@ namespace Arcade3D {
 
     /** The color of a color in the shadow. */
     export function darker(color: number): number {
-        return SHADOW[color]
+        return darkOf[color]
     }
 
     let map: tiles.TileMapData = null
@@ -3794,7 +4094,7 @@ namespace Arcade3D {
     }
 
     function shade(color: number, light: number): number {
-        return light > 0.55 ? color : light > 0.15 ? SHADOW[color] : SHADOW[SHADOW[color]]
+        return light > 0.55 ? color : light > 0.15 ? darkOf[color] : darkOf[darkOf[color]]
     }
 
     function paintParts(t: Thing3D, flash: boolean) {
@@ -3890,7 +4190,7 @@ namespace Arcade3D {
         const e = t._edges
         for (let i = 0; i < e.length; i += 5) {
             const side = e[i]       // 0 left, 1 right, 2 top, 3 bottom
-            const color = flash ? 1 : SHADOW[e[i + 4]]
+            const color = flash ? 1 : darkOf[e[i + 4]]
             if (side < 2) {
                 const x = e[i + 1] * big - w
                 if (side == 0 ? right >= x : right <= x) continue
@@ -3965,7 +4265,7 @@ namespace Arcade3D {
         const x = b.x + (getCameraX() > b.x ? s : -s)
         const y = b.y + (getCameraY() > b.y ? s : -s)
         const z = b.z + (getCameraZ() > b.z ? s : -s)
-        paintFace([x, b.y - s, b.z - s, x, b.y + s, b.z - s, x, b.y + s, b.z + s, x, b.y - s, b.z + s], SHADOW[b.color])
+        paintFace([x, b.y - s, b.z - s, x, b.y + s, b.z - s, x, b.y + s, b.z + s, x, b.y - s, b.z + s], darkOf[b.color])
         paintFace([b.x - s, y, b.z - s, b.x + s, y, b.z - s, b.x + s, y, b.z + s, b.x - s, y, b.z + s], b.color)
         paintFace([b.x - s, b.y - s, z, b.x + s, b.y - s, z, b.x + s, b.y + s, z, b.x - s, b.y + s, z], b.color)
     }
@@ -4308,7 +4608,7 @@ namespace Arcade3D {
     /** A smooth shape: slopes and curves instead of cubes. You can change it later. */
     //% blockNamespace=Arcade3D
     export class Smooth3D {
-        _faces: number[]      // [corners, group, nx, ny, nz, x, y, z, ...] for every face
+        _faces: number[]      // [corners, group, nx, ny, nz, smooth, x, y, z, ..., (corner normals)] for every face
         _cells: number[]      // the invisible blocks it put into the world: x, y, z, ...
         _id: number
 
@@ -4463,6 +4763,9 @@ namespace Arcade3D {
             const f: number[] = []
             const s = this
             // one face from corners given in the box: [X, Y, Z, X, Y, Z, ...]
+            // group 1 of round shapes is their curved side: smooth light there
+            const round = this.shape == SmoothShape.Ball || this.shape == SmoothShape.Dome
+                || this.shape == SmoothShape.Cylinder || this.shape == SmoothShape.Cone
             const face = (group: number, box: number[]) => {
                 const n = box.length / 3
                 const w: number[] = []
@@ -4478,8 +4781,10 @@ namespace Arcade3D {
                 for (let i = 0; i < n; i++) { mx += w[i * 3]; my += w[i * 3 + 1]; mz += w[i * 3 + 2] }
                 const cx = s.x + s.w / 2, cy = s.y + s.h / 2, cz = s.z + s.d / 2
                 if (nx * (mx / n - cx) + ny * (my / n - cy) + nz * (mz / n - cz) < 0) { nx = -nx; ny = -ny; nz = -nz }
-                f.push(n); f.push(group); f.push(nx); f.push(ny); f.push(nz)
+                const curved = round && group == 1
+                f.push(n); f.push(group); f.push(nx); f.push(ny); f.push(nz); f.push(curved ? 1 : 0)
                 for (const v of w) f.push(v)
+                if (curved) for (let i = 0; i < n; i++) s._normal(w[i * 3], w[i * 3 + 1], w[i * 3 + 2], nx, ny, nz, f)
             }
             const sh = this.shape
             if (sh == SmoothShape.Ramp) {
@@ -4533,6 +4838,27 @@ namespace Arcade3D {
             this._faces = f
         }
 
+        // The direction the curved surface looks at this corner (length 1)
+        _normal(px: number, py: number, pz: number, fx: number, fy: number, fz: number, out: number[]) {
+            const rx = this.w / 2, ry = this.h / 2, rz = this.d / 2
+            const dx = (px - (this.x + rx)) / (rx * rx)
+            const dz = (pz - (this.z + rz)) / (rz * rz)
+            let nx = dx, ny = 0, nz = dz
+            if (this.shape == SmoothShape.Ball) ny = (py - (this.y + ry)) / (ry * ry)
+            else if (this.shape == SmoothShape.Dome) ny = (py - this.y) / (this.h * this.h)
+            else if (this.shape == SmoothShape.Cone) {
+                // sideways out, and up as much as the slope leans
+                const flat = Math.sqrt(dx * dx * rx * rx + dz * dz * rz * rz)
+                if (flat < 0.0001) { out.push(fx); out.push(fy); out.push(fz); return }
+                const l2 = Math.sqrt(nx * nx + nz * nz)
+                nx /= l2; nz /= l2
+                ny = (rx + rz) / 2 / this.h
+            }
+            const l = Math.sqrt(nx * nx + ny * ny + nz * nz)
+            if (l < 0.000001) { out.push(fx); out.push(fy); out.push(fz); return }
+            out.push(nx / l); out.push(ny / l); out.push(nz / l)
+        }
+
         _paint() {
             if (!this._faces) this._build()
             const f = this._faces
@@ -4544,10 +4870,16 @@ namespace Arcade3D {
             let i = 0
             while (i < f.length) {
                 const n = f[i]
+                const curved = f[i + 5] == 1
                 const corners: number[] = []
-                for (let k = 0; k < n * 3; k++) corners.push(f[i + 5 + k])
-                paintShaded(corners, n, this.material, f[i + 2], f[i + 3], f[i + 4], this._id * 8 + f[i + 1])
-                i += 5 + n * 3
+                for (let k = 0; k < n * 3; k++) corners.push(f[i + 6 + k])
+                let normals: number[] = null
+                if (curved) {
+                    normals = []
+                    for (let k = 0; k < n * 3; k++) normals.push(f[i + 6 + n * 3 + k])
+                }
+                paintShaded(corners, n, this.material, f[i + 2], f[i + 3], f[i + 4], this._id * 8 + f[i + 1], normals)
+                i += 6 + n * 3 + (curved ? n * 3 : 0)
             }
         }
     }
