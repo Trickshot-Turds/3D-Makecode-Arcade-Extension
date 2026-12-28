@@ -1,92 +1,13 @@
 /**
- * 3DArcade 0.13.0 - extension source only
+ * 3DArcade 0.14.0 - extension source only
  *
- * 0.13.0:
- * - Shadows and corners are easier to see: cast shadows can be darker
- *   than faces that just look away from the sun, and deep corners get
- *   two shades darker
- * - Lighting blocks with sliders: sun brightness, ambient light, shadow
- *   darkness and corner darkness; where the sun is (direction and height);
- *   and ready-made light: day, morning, evening, night, cave, studio
- * - A picture quality slider from 1 (fastest) to 5 (best)
- *
- * 0.12.0: better pictures
- * - 3D colors: a palette made for 3D (real dark greens, browns, stone
- *   greys and a soft sky), switched on by "start 3D game". The block
- *   "3D colors classic" brings back the normal Arcade colours.
- * - Soft corner shadows (ambient occlusion): corners, the foot of walls
- *   and the places where things touch the ground get darker, softly
- * - Smooth light on round shapes: balls, domes, cylinders and cones fade
- *   from light to dark instead of showing their flat faces
- * - A calmer sky: solid at the top and at the horizon, with a fine blend
- *   in between
- *
- * 0.11.0:
- * - The look: a sky that fades to the horizon, fog, smooth shading and
- *   outline edges (all on after "start 3D game", each with its own block)
- * - Any screen size: set 320x240 with userconfig and the 3D world is sharper
- * - Smooth shapes: ramps, roofs, pyramids, balls, cylinders, cones and
- *   domes with real slopes and curves, solid to stand on
- * - Models: group parts and smooth shapes, then move, copy, paint or
- *   remove them together
- * - Faster: chunks found through buckets, 1 byte per block, whole-number
- *   depth, nothing drawn again while nothing moves, view distance
- * - Fixes: the easy player no longer takes over your own camera; clearing
- *   the world also forgets parts, shapes and the tilemap build; problems
- *   are shown in plain words
- *
- * 0.10.0:
- * - Easy blocks: start a 3D game, a player that walks, levels from a picture,
- *   and 3D enemies, all with simple blocks
- * - Pick materials from a menu instead of by number
- * - Textures use a material's own shades, if it has them
- * - Parts: build with houses, stairs, towers, trees and big blocks
- * - Tilemaps: a whole level from one tilemap, with parts and enemies on tiles
- * - Renders more than 2 times faster, without holes between blocks
- * - The easy blocks can draw things into the 3D world
- *
- * 0.9.1:
- * - Render box: draw only the blocks inside a box, so one world can hold
- *   separate scenes (e.g. a hidden workbench next to the player's area)
- *
- * 0.9.0:
- * - Tilemap building: turn the current tilemap into a 3D world. Tiles
- *   become columns of blocks (a material, or textured with the tile's
- *   own art), walls and an optional floor are filled in, and the 3D
- *   world can follow tile changes and level switches automatically
- * - Shaded tile art: textured faces turned away from the sun get a
- *   dithered shadow so tile-art blocks still look 3D
- * - Camera helpers to follow a sprite through the 3D tilemap
- *
- * 0.8.0 (optimised):
- * - Rasterizer steps edge functions incrementally (no per-pixel calls
- *   or divisions)
- * - Greedy meshes are cached per chunk; only chunks whose blocks
- *   changed (and touching neighbours) are re-meshed
- * - Faster block reads while meshing, no per-slice allocations
- * - Shade ramps: give a material its own light-to-dark palette
- *   colours instead of "base colour minus 1, 2, 3"
- * - Ordered dithering between ramp colours for smooth shading
- * - drawnBounds(): screen rectangle that the last render drew into
- * Reusable XYZ voxel engine for MakeCode Arcade
- *
- * Features:
- * - XYZ voxel storage
- * - Greedy meshing
- * - Triangle rasterization
- * - Perspective projection
- * - Depth buffer
- * - Camera controls
- * - Material colors
- * - Procedural textures
- * - Ambient and directional lighting
- * - Voxel shadow checks
- * - 2D / 3D rendering mode
- */
-
-//% color="#3978B9" weight=100 icon="\uf1b2" block="3DArcade"
-//% groups='["Easy start", "Player", "Enemies and things", "Events", "Build your own", "Parts", "Smooth shapes", "Models", "World", "Look", "Speed and problems", "Camera", "Lighting", "Materials", "Textures", "Rendering", "Tilemap", "Engine", "Physics", "Information"]'
-namespace Arcade3D {
+ * 0.14.0:
+ * - Soft outline edges: the lines are a darker shade of the face they are
+ *   on instead of black, so borders look smooth (block "3D outline style")
+ * - Any pixel size: "3D pixel size" draws 1x1, 2x2, 3x3 or 4x4 pixels, so a
+ *   big screen (640x480) can still run fast
+ 
+ 
 
     // ==================================================
     // ENUMS
@@ -635,6 +556,8 @@ namespace Arcade3D {
     // outlines: dark lines where faces meet and around everything
     let outlineOn = false
     let outlineColor = 15
+    // soft: a line is the face's own colour, two shades darker
+    let outlineSoft = false
     // which face each pixel shows (for the outlines), one byte per pixel
     let faceIds: Buffer = null
     let faceId = 1
@@ -730,7 +653,21 @@ namespace Arcade3D {
     //% block="3D graphics $quality" blockId=arcade3d_quality
     //% group="Speed and problems" weight=100
     export function setGraphics(quality: Quality3D) {
-        let size = quality == Quality3D.Fast ? 2 : 1
+        setPixelSize(quality == Quality3D.Fast ? 2 : 1)
+    }
+
+    /**
+     * How big one 3D pixel is: 1 draws every screen pixel, 2 draws 2x2, and
+     * so on (it has to fit the screen evenly; otherwise the nearest that does).
+     * Bigger is faster: 2 is 4 times less work, 4 is 16 times less.
+     */
+    //% block="3D pixel size $size" blockId=arcade3d_pixel_size
+    //% size.min=1 size.max=4 size.defl=1
+    //% group="Speed and problems" weight=99
+    export function setPixelSize(size: number) {
+        size = clamp(Math.round(size), 1, 8)
+        // it must fit the screen evenly
+        while (size > 1 && (SCREEN_W % size != 0 || SCREEN_H % size != 0)) size--
         if (size == px) return
         px = size
         RW = Math.idiv(SCREEN_W, px)
@@ -750,6 +687,11 @@ namespace Arcade3D {
     export function setViewDistance(blocks: number) {
         viewFar = Math.max(0, blocks)
         changed = true
+    }
+
+    /** How big one 3D pixel is now (1 = every screen pixel). */
+    export function pixelSize(): number {
+        return px
     }
 
     /** How far the 3D world is drawn (0: everything). */
@@ -2403,8 +2345,14 @@ namespace Arcade3D {
                         if (far >= fogFar || BAYER[((y & 3) << 2) + (x & 3)] < (far - fogNear) / (fogFar - fogNear)) line = false
                     }
                     if (line) {
-                        if (px == 1) framebuffer.setPixel(x, y, outlineColor)
-                        else framebuffer.fillRect(x * px, y * px, px, px, outlineColor)
+                        let c = outlineColor
+                        if (outlineSoft) {
+                            c = framebuffer.getPixel(x * px, y * px)
+                            c = darkOf[darkOf[c]]
+                            if (c == 0) c = outlineColor
+                        }
+                        if (px == 1) framebuffer.setPixel(x, y, c)
+                        else framebuffer.fillRect(x * px, y * px, px, px, c)
                     }
                 }
                 at++
@@ -2460,6 +2408,17 @@ namespace Arcade3D {
         outlineOn = on
         outlineColor = clamp(Math.floor(color), 1, 15)
         faceIds = null
+        changed = true
+    }
+
+    /**
+     * Sharp: the outlines are one colour (black by default). Soft: each line
+     * is its face's own colour, two shades darker, so borders look smoother.
+     */
+    //% block="3D outline style $style" blockId=arcade3d_outline_style
+    //% group="Look" weight=89
+    export function setOutlineStyle(style: OutlineStyle3D) {
+        outlineSoft = style == OutlineStyle3D.Soft
         changed = true
     }
 
@@ -2946,6 +2905,13 @@ namespace Arcade3D {
  * Places: x goes right, y goes up, z goes forward. One block is 1 big.
  * Directions are in degrees: 0 = forward (z), 90 = right (x).
  */
+
+enum OutlineStyle3D {
+    //% block="sharp"
+    Sharp,
+    //% block="soft"
+    Soft
+}
 
 enum Light3D {
     //% block="day"
