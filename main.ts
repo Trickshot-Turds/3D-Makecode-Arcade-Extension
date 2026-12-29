@@ -1,5 +1,28 @@
 /**
- * 3DArcade 0.14.0 - extension source only
+ * 3DArcade 0.17.0 - extension source only
+ *
+ * 0.17.0:
+ * - Faster everywhere: the depth of each pixel is kept in a plain list that never
+ *   needs clearing, outlines read it directly, and with bigger pixels the picture
+ *   goes straight onto the screen (no full-size background copy)
+ * - "3D picture image": the 3D picture itself, at its own size
+ * - "3D HD preset": one block for a 1080p game (speed, balanced or sharp)
+ *
+ * 0.16.0:
+ * - HD: "3D picture resolution" from 1080p HD (1920x1080) down to 160x90,
+ *   for a 1920x1080 screen (see the README: 2 lines at the top of your game)
+ * - With bigger pixels the picture is drawn small and scaled to the screen
+ *   in one fast copy: 1.5 to 2.5 times faster on big screens
+ * - Pixel sizes up to 12; the FPS goal picks its biggest pixels for the screen
+ *
+ * 0.15.0:
+ * - A Graphics section in the toolbox: picture quality, pixel size, outlines,
+ *   corner shadows and smooth light, all in one place
+ * - FPS controls: a frames-per-second goal (bigger pixels only when the
+ *   picture can't keep up, sharp again when it can), sharp picture when the
+ *   view stops, a most-frames-per-second limit, an FPS counter, and blocks
+ *   that tell the FPS, the time one picture takes and the pixel size now
+ * - Changing the pixel size reuses its buffers instead of making new ones
  *
  * 0.14.0:
  * - Soft outline edges: the lines are a darker shade of the face they are
@@ -91,7 +114,7 @@
  */
 
 //% color="#3978B9" weight=100 icon="\uf1b2" block="3DArcade"
-//% groups='["Easy start", "Player", "Enemies and things", "Events", "Build your own", "Parts", "Smooth shapes", "Models", "World", "Look", "Speed and problems", "Camera", "Lighting", "Materials", "Textures", "Rendering", "Tilemap", "Engine", "Physics", "Information"]'
+//% groups='["Easy start", "Graphics", "Player", "Enemies and things", "Events", "Build your own", "Parts", "Smooth shapes", "Models", "World", "Look", "Speed and problems", "Camera", "Lighting", "Materials", "Textures", "Rendering", "Tilemap", "Engine", "Physics", "Information"]'
 namespace Arcade3D {
 
     // ==================================================
@@ -471,8 +494,8 @@ namespace Arcade3D {
     }
 
     export function depthAt(x: number,y: number): number {
-        if (x < 0 || y < 0 || x >= SCREEN_W || y >= SCREEN_H || !depthBuffer) return 1000000
-        let d = depthBuffer.getNumber(NumberFormat.UInt16LE, (Math.idiv(Math.floor(y), px) * RW + Math.idiv(Math.floor(x), px)) << 1)
+        if (x < 0 || y < 0 || x >= SCREEN_W || y >= SCREEN_H || !depth) return 1000000
+        let d = depth[Math.idiv(Math.floor(y), px) * RW + Math.idiv(Math.floor(x), px)] - depthStamp
         return d > 0 ? DEPTH_SCALE / d : 1000000
     }
 
@@ -623,13 +646,34 @@ namespace Arcade3D {
     }
 
     let framebuffer = image.create(SCREEN_W, SCREEN_H)
+    // the 3D picture at its own size (RW x RH); with bigger pixels it is scaled to the
+    // screen in one go at the end, which is much faster on a big (HD) screen
+    let pic = framebuffer
+    let picCache: Image[] = []
+    let screenDrawer = false
+    let frameIsBackground = false
+
+    /**
+     * The 3D picture at its own size (the screen size divided by the pixel size).
+     * Read it instead of the background image: with bigger pixels the 3D picture is
+     * drawn straight onto the screen and is no longer the background image.
+     */
+    //% block="3D picture image" blockId=arcade3d_picture_image
+    //% group="Graphics" weight=58
+    export function pictureImage(): Image {
+        return pic
+    }
     // How near the drawn surface is at each pixel, as a 16-bit whole number
     // (bigger is nearer, 0 is nothing). A buffer of whole numbers takes 38 KB
     // and makes no garbage; a list of decimal numbers took far more on a console.
     const DEPTH_SCALE = 12000
     // depth is stepped across a row in 1/64ths, so it stays a whole number
     const DEPTH_FIX = 64
-    let depthBuffer: Buffer = null
+    // depth of every pixel of the 3D picture (bigger = nearer). A plain list is faster
+    // than a buffer in the simulator. Each picture adds depthStamp, so the list never
+    // has to be cleared: what is below the stamp is from an older picture (empty).
+    let depth: number[] = null
+    let depthStamp = 0
     // Pixel size: 1 draws every pixel, 2 draws 2x2 pixels (4 times less work)
     let px = 1
     let RW = SCREEN_W
@@ -736,7 +780,7 @@ namespace Arcade3D {
      * but it is about 4 times less work, so games stay smooth on a real console.
      */
     //% block="3D graphics $quality" blockId=arcade3d_quality
-    //% group="Speed and problems" weight=100
+    //% group="Graphics" weight=90
     export function setGraphics(quality: Quality3D) {
         setPixelSize(quality == Quality3D.Fast ? 2 : 1)
     }
@@ -748,16 +792,88 @@ namespace Arcade3D {
      */
     //% block="3D pixel size $size" blockId=arcade3d_pixel_size
     //% size.min=1 size.max=4 size.defl=1
-    //% group="Speed and problems" weight=99
+    //% group="Graphics" weight=89
     export function setPixelSize(size: number) {
-        size = clamp(Math.round(size), 1, 8)
-        // it must fit the screen evenly
+        size = fitPixel(clamp(Math.round(size), 1, 12))
+        // the FPS goal may draw bigger pixels for a while: that is not a change of the size you chose
+        if (size == basePx && (targetFps > 0 || size == px)) return
+        basePx = size
+        forgetMeasurements()
+        usePixels(size)
+    }
+
+    /**
+     * How sharp the 3D picture is, by its size. 1080p HD needs a 1920x1080 screen
+     * (2 lines at the top of your game, see the README); on a smaller screen it is
+     * as sharp as the screen. Sharper is slower: in the simulator 1080p takes about
+     * 2 seconds per picture, 270p about 5 pictures per second, 90p about 18.
+     */
+    //% block="3D picture resolution $res" blockId=arcade3d_resolution
+    //% res.defl=Resolution3D.P270
+    //% group="Graphics" weight=118
+    export function setResolution(res: Resolution3D) {
+        const heights = [1080, 720, 540, 360, 270, 180, 135, 90]
+        const h = heights[clamp(res, 0, heights.length - 1)]
+        setPixelSize(Math.max(1, Math.round(SCREEN_H / h)))
+    }
+
+    /**
+     * One block for an HD game: picture quality, resolution and an FPS goal that fit
+     * together. Speed: plain look, big pixels, as fast as it gets. Balanced: nice look,
+     * 270p while moving, sharp when still. Sharp: full 1080p when still, big pixels while moving.
+     */
+    //% block="3D HD preset $preset" blockId=arcade3d_hd_preset
+    //% group="Graphics" weight=119
+    export function setHDPreset(preset: HDPreset3D) {
+        if (preset == HDPreset3D.Speed) {
+            setQuality(1)
+            setResolution(Resolution3D.P135)
+            setFpsGoal(30)
+        } else if (preset == HDPreset3D.Balanced) {
+            setQuality(3)
+            setResolution(Resolution3D.P270)
+            setFpsGoal(20)
+        } else {
+            setQuality(4)
+            setResolution(Resolution3D.P1080)
+            setFpsGoal(15)
+        }
+        setSharpWhenStill(true)
+        setMaxFps(0)
+    }
+
+    /** True when the screen is 1920x1080 or bigger. */
+    //% block="3D screen is HD" blockId=arcade3d_is_hd
+    //% group="Graphics" weight=59
+    export function screenIsHD(): boolean {
+        return SCREEN_W >= 1920 && SCREEN_H >= 1080
+    }
+
+    // the nearest size at or below this that fits the screen evenly
+    function fitPixel(size: number): number {
         while (size > 1 && (SCREEN_W % size != 0 || SCREEN_H % size != 0)) size--
+        return size
+    }
+
+    let depthBuffers: number[][] = []
+    let faceBuffers: Buffer[] = []
+
+    // draws with this pixel size from the next picture on (buffers are kept for each size)
+    function usePixels(size: number) {
         if (size == px) return
+        depthBuffers[px] = depth
+        faceBuffers[px] = faceIds
         px = size
         RW = Math.idiv(SCREEN_W, px)
         RH = Math.idiv(SCREEN_H, px)
-        depthBuffer = null
+        depth = depthBuffers[px] || null
+        faceIds = faceBuffers[px] || null
+        if (px == 1) pic = framebuffer
+        else {
+            if (!picCache[px]) picCache[px] = image.create(RW, RH)
+            pic = picCache[px]
+        }
+        pic.fill(0)
         framebuffer.fill(0)
         changed = true
     }
@@ -774,9 +890,214 @@ namespace Arcade3D {
         changed = true
     }
 
-    /** How big one 3D pixel is now (1 = every screen pixel). */
+    /** How big one 3D pixel is now (1 = every screen pixel). With an FPS goal it can be bigger than the size you set. */
+    //% block="3D pixel size now" blockId=arcade3d_pixel_now
+    //% group="Graphics" weight=60
     export function pixelSize(): number {
         return px
+    }
+
+    // ==================================================
+    // GRAPHICS: FRAMES PER SECOND
+    // ==================================================
+
+    let targetFps = 0           // 0: always the pixel size you set
+    let autoMaxPx = 4           // the FPS goal never draws pixels bigger than this
+    let basePx = 1              // the pixel size you set
+    let sharpWhenStill = true
+    let movePx = 0              // the pixel size the FPS goal used before the view stopped
+    let stillSince = 0          // when the picture stopped changing (0: it is changing)
+    let renderMs = 0            // how long one picture takes (smoothed)
+    let gapMs = 0               // time between two pictures (smoothed)
+    let lastRenderAt = 0
+    let autoWait = 0            // pictures to wait before the next pixel size change
+    let showFps = false
+    let fpsDrawerAdded = false
+
+    /**
+     * A goal for frames per second. When the picture can't keep up, the 3D
+     * pixels get bigger (faster); when it can, they get sharp again. They are
+     * never smaller than "3D pixel size". 0 turns it off.
+     * @param fps frames per second, eg: 30
+     * @param biggest the biggest pixels it may use, eg: 4
+     */
+    //% block="3D frames per second goal $fps || biggest pixels $biggest" blockId=arcade3d_fps_goal
+    //% fps.min=0 fps.max=60 fps.defl=30 biggest.min=0 biggest.max=12 biggest.defl=0
+    //% group="Graphics" weight=110
+    export function setFpsGoal(fps: number, biggest: number = 0) {
+        fps = Math.max(0, Math.min(120, Math.round(fps)))
+        // 0: for the screen (a picture never smaller than about 160 wide)
+        autoMaxPx = biggest > 0 ? clamp(Math.round(biggest), 1, 12) : clamp(Math.max(4, Math.idiv(SCREEN_W, 160)), 1, 12)
+        if (fps == targetFps) return
+        targetFps = fps
+        autoWait = 0
+        movePx = 0
+        forgetMeasurements()
+        if (!targetFps) usePixels(basePx)
+    }
+
+    /** With an FPS goal: when nothing moves, draw one sharp picture (the size you set). */
+    //% block="3D sharp picture when still $on" blockId=arcade3d_sharp_still
+    //% on.shadow=toggleOnOff on.defl=true
+    //% group="Graphics" weight=108
+    export function setSharpWhenStill(on: boolean) {
+        sharpWhenStill = on
+    }
+
+    /** The most pictures per second (fewer saves time for the game). 0: as many as it can. */
+    //% block="3D most frames per second $fps" blockId=arcade3d_max_fps
+    //% fps.min=0 fps.max=60 fps.defl=30
+    //% group="Graphics" weight=106
+    export function setMaxFps(fps: number) {
+        frameTime = fps <= 0 ? 0 : Math.round(1000 / fps)
+    }
+
+    /** Shows frames per second and the 3D picture size in a corner. */
+    //% block="3D show FPS $on" blockId=arcade3d_show_fps
+    //% on.shadow=toggleOnOff on.defl=true
+    //% group="Graphics" weight=104
+    export function setShowFps(on: boolean) {
+        showFps = on
+        if (on && !fpsDrawerAdded) {
+            fpsDrawerAdded = true
+            scene.createRenderable(250, function (target: Image, camera: scene.Camera) {
+                if (!showFps || mode != RenderMode.ThreeD) return
+                let f = SCREEN_W >= 320 ? image.doubledFont(image.font8) : image.font8
+                if (SCREEN_W >= 960) f = image.doubledFont(f)
+                const text = framesPerSecond() + " fps " + RW + "x" + RH
+                const h = f.charHeight + 2
+                target.fillRect(0, SCREEN_H - h, text.length * f.charWidth + 4, h, 15)
+                target.print(text, 2, SCREEN_H - h + 1, 5, f)
+            })
+        }
+    }
+
+    /** Pictures per second, while the picture changes. */
+    //% block="3D FPS" blockId=arcade3d_fps
+    //% group="Graphics" weight=62
+    export function framesPerSecond(): number {
+        if (!gapMs || game.runtime() - lastRenderAt > 1000) return 0
+        return Math.round(1000 / gapMs)
+    }
+
+    /** How many milliseconds one 3D picture takes to draw. */
+    //% block="3D time per picture (ms)" blockId=arcade3d_render_ms
+    //% group="Graphics" weight=61
+    export function renderTime(): number {
+        return Math.round(renderMs)
+    }
+
+    // measured time per frame and per picture for each pixel size (index = size)
+    let gapAt: number[] = []
+    let renderAt: number[] = []
+    let countAt: number[] = []  // how many frames were measured at each size
+    let skipNext = 0            // the first picture after a size change is slow (buffers): not measured
+    let sinceForget = 0
+
+    function forgetMeasurements() {
+        gapAt = []
+        renderAt = []
+        countAt = []
+        // after a settings change the world is rebuilt over the next frames: not typical
+        skipNext = 10
+    }
+
+    // the time one frame would take with pixel size p: measured, or worked out from the
+    // size in use (measured: a picture costs about 1/size, because the sky, fog and the
+    // rest of the frame do not shrink with the pixels)
+    function predictGap(p: number): number {
+        if (gapAt[p] && (countAt[p] || 0) >= 3) return gapAt[p]
+        const g = gapAt[px] || 0, r3 = renderAt[px] || 0
+        const picture = r3 * px / p
+        // smaller pixels: the frame takes at least as long as now, longer if the picture gets
+        // longer than the frame (frames are often paced by the rest of the game, not the picture)
+        if (p < px) return Math.max(g, picture + 0.2 * Math.max(0, g - r3))
+        return Math.max(0, g - r3) + picture
+    }
+
+    // one picture from the engine's own loop, timed for the FPS goal
+    function timedRender(adjust: boolean) {
+        const t = control.millis()
+        render()
+        const now = control.millis()
+        const ms = now - t
+        if (!adjust) return
+        // the first frames after a pause are not typical (menus, loading): not measured
+        if (!lastRenderAt || now - lastRenderAt > 300) skipNext = Math.max(skipNext, 2)
+        const gap = lastRenderAt && now - lastRenderAt < 1000 ? now - lastRenderAt : 0
+        lastRenderAt = now
+        // far too slow (one picture takes 3 frames of the goal or more): don't wait to
+        // measure, go straight to pixels that should be fast enough
+        if (targetFps > 0 && ms > 3000 / targetFps && px < autoMaxPx) {
+            let p = px
+            while (p < autoMaxPx && ms * px / p > 700 / targetFps) p++
+            while (p > px && fitPixel(p) != p) p--
+            if (p == px) p = autoMaxPx
+            usePixels(fitPixel(p))
+            skipNext = 1
+            autoWait = 2
+            return
+        }
+        if (skipNext > 0) { skipNext--; return }
+        renderMs = renderMs ? renderMs * 0.6 + ms * 0.4 : ms
+        if (gap) gapMs = gapMs ? gapMs * 0.6 + gap * 0.4 : gap
+        renderAt[px] = renderAt[px] ? renderAt[px] * 0.5 + ms * 0.5 : ms
+        if (gap) {
+            gapAt[px] = gapAt[px] ? gapAt[px] * 0.5 + gap * 0.5 : gap
+            countAt[px] = (countAt[px] || 0) + 1
+        }
+        // decide only from a few real measurements (of the sharp size too)
+        if (targetFps <= 0 || (countAt[px] || 0) < 3) return
+        // the scene changes: now and then measure the other sizes again
+        // (the sharp size and the size in use are kept, to compare with)
+        if (++sinceForget > 600) {
+            sinceForget = 0
+            const g = gapAt[px], r3 = renderAt[px], c = countAt[px]
+            const gb = gapAt[basePx], rb = renderAt[basePx], cb = countAt[basePx]
+            forgetMeasurements()
+            skipNext = 0
+            gapAt[px] = g; renderAt[px] = r3; countAt[px] = c
+            gapAt[basePx] = gb; renderAt[basePx] = rb; countAt[basePx] = cb
+        }
+        if (autoWait > 0) { autoWait--; return }
+        const budget = 1000 / targetFps
+        // the smallest pixel size that reaches the goal. Going sharper needs a clear margin,
+        // so it does not flip back and forth.
+        let pick = 0, bestP = basePx, bestG = 1e9
+        for (let p = basePx; p <= autoMaxPx; p++) {
+            if (fitPixel(p) != p) continue
+            const g = predictGap(p)
+            if (g < bestG) { bestG = g; bestP = p }
+            if (!pick && g <= budget * (p < px ? 0.85 : 1.05)) pick = p
+        }
+        // nothing reaches the goal: bigger pixels only if they make it much faster (at least
+        // 1.4 times the frames); if the rest of the game is the slow part, stay sharp
+        if (!pick) pick = bestG * 1.4 < predictGap(basePx) ? bestP : basePx
+        if (pick != px) {
+            usePixels(pick)
+            skipNext = 1
+            autoWait = 3
+        }
+    }
+
+    // the engine's loop: draws when something changed; sharp again when the view stops
+    function engineFrame() {
+        if (!running || mode != RenderMode.ThreeD) return
+        if (changed) {
+            stillSince = 0
+            if (movePx && targetFps > 0) { usePixels(movePx); movePx = 0; skipNext = 1 }
+            timedRender(true)
+            return
+        }
+        if (targetFps > 0 && sharpWhenStill && px > basePx) {
+            if (!stillSince) stillSince = game.runtime()
+            else if (game.runtime() - stillSince > 150) {
+                movePx = px
+                usePixels(basePx)
+                timedRender(false)
+                stillSince = 0
+            }
+        }
     }
 
     /** How far the 3D world is drawn (0: everything). */
@@ -1302,8 +1623,11 @@ namespace Arcade3D {
     // ==================================================
 
     function clearDepthBuffer() {
-        if (!depthBuffer || depthBuffer.length != RW * RH * 2) depthBuffer = control.createBuffer(RW * RH * 2)
-        else depthBuffer.fill(0)
+        if (!depth || depth.length != RW * RH) {
+            depth = []
+            for (let i = 0; i < RW * RH; i++) depth.push(0)
+        }
+        depthStamp += 65536
         if (outlineOn) {
             if (!faceIds || faceIds.length != RW * RH) faceIds = control.createBuffer(RW * RH)
             else faceIds.fill(0)
@@ -1457,6 +1781,7 @@ namespace Arcade3D {
 
         let plain = activeTexture == TextureStyle.Solid && !activeTile
         let ids = outlineOn ? faceIds : null
+        let dep = depth, st = depthStamp
         let fid = faceId
         let ramp = smoothRamp
         let ao = aoFace
@@ -1467,27 +1792,25 @@ namespace Arcade3D {
                 if (l < 0) l = 0
                 if (r >= RW) r = RW - 1
                 if (l > r) continue
-                let at = (y * RW + l) << 1
+                let at = y * RW + l
                 // depth in whole numbers: no decimal maths in this loop
                 let z = Math.round((ix * (l + 0.5) + iy * (y + 0.5) + ic) * (DEPTH_SCALE * DEPTH_FIX))
                 let run = -1
                 for (let x = l; x <= r; x++) {
                     let q = z >> 6
-                    if (q > depthBuffer.getNumber(NumberFormat.UInt16LE, at)) {
-                        depthBuffer.setNumber(NumberFormat.UInt16LE, at, q)
-                        if (ids) ids[at >> 1] = fid
+                    if (q + st > dep[at]) {
+                        dep[at] = q + st
+                        if (ids) ids[at] = fid
                         if (run < 0) run = x
                     } else if (run >= 0) {
-                        if (px == 1) framebuffer.fillRect(run, y, x - run, 1, color)
-                        else framebuffer.fillRect(run * px, y * px, (x - run) * px, px, color)
+                        pic.fillRect(run, y, x - run, 1, color)
                         run = -1
                     }
-                    at += 2
+                    at++
                     z += dz
                 }
                 if (run >= 0) {
-                    if (px == 1) framebuffer.fillRect(run, y, r - run + 1, 1, color)
-                    else framebuffer.fillRect(run * px, y * px, (r - run + 1) * px, px, color)
+                    pic.fillRect(run, y, r - run + 1, 1, color)
                 }
             }
             return
@@ -1520,7 +1843,7 @@ namespace Arcade3D {
             if (l < 0) l = 0
             if (r >= RW) r = RW - 1
             if (l > r) continue
-            let at = (y * RW + l) << 1
+            let at = y * RW + l
             let iz = ix * (l + 0.5) + iy * (y + 0.5) + ic
             let z = Math.round(iz * (DEPTH_SCALE * DEPTH_FIX))
             let uz = ux * (l + 0.5) + uy * (y + 0.5) + uc
@@ -1529,7 +1852,7 @@ namespace Arcade3D {
             let row = (y & 3) << 2
             for (let x = l; x <= r; x++) {
                 let q = z >> 6
-                if (q > depthBuffer.getNumber(NumberFormat.UInt16LE, at)) {
+                if (q + st > dep[at]) {
                     let col = color
                     if (tile) {
                         let u = uz / iz, v = vz / iz
@@ -1567,13 +1890,12 @@ namespace Arcade3D {
                     if (col > 0) {
                         // fog thickens with distance: (distance - near) / (far - near)
                         if (fogging && BAYER[row + (x & 3)] < (DEPTH_SCALE / q - fogNear) * fogSpan / DEPTH_SCALE) col = fogColor
-                        if (ids) ids[at >> 1] = fid
-                        depthBuffer.setNumber(NumberFormat.UInt16LE, at, q)
-                        if (px == 1) framebuffer.setPixel(x, y, col)
-                        else framebuffer.fillRect(x * px, y * px, px, px, col)
+                        if (ids) ids[at] = fid
+                        dep[at] = q + st
+                        pic.setPixel(x, y, col)
                     }
                 }
-                at += 2
+                at++
                 z += dz
                 iz += ix
                 uz += ux
@@ -1683,7 +2005,7 @@ namespace Arcade3D {
     /** Round shapes fade smoothly from light to dark (instead of flat faces). */
     //% block="3D smooth light on round shapes $on" blockId=arcade3d_smooth_light
     //% on.shadow=toggleOnOff on.defl=true
-    //% group="Look" weight=91
+    //% group="Graphics" weight=83
     export function setSmoothLight(on: boolean) {
         smoothLight = on
         changed = true
@@ -2356,25 +2678,44 @@ namespace Arcade3D {
         for (let paint of painters) paint()
         drawOutlines()
 
-        scene.setBackgroundImage(framebuffer)
+        if (pic == framebuffer) {
+            scene.setBackgroundImage(framebuffer)
+            frameIsBackground = true
+        } else {
+            // bigger pixels: the small picture is scaled straight onto the screen behind the
+            // sprites, in one fast copy (no full-size background image to copy as well)
+            if (!screenDrawer) {
+                screenDrawer = true
+                scene.createRenderable(-1000, function (target: Image, camera: scene.Camera) {
+                    if (running && mode == RenderMode.ThreeD && pic != framebuffer)
+                        target.blit(0, 0, SCREEN_W, SCREEN_H, pic, 0, 0, RW, RH, false, false)
+                })
+            }
+            // (asking Arcade for the background would make a new full-size one)
+            if (frameIsBackground) {
+                scene.setBackgroundImage(null)
+                frameIsBackground = false
+            }
+        }
     }
 
     // A smooth gradient from skyTop high up to skyLow at the horizon
     function drawSky() {
         if (!skyOn) {
-            framebuffer.fill(0)
+            pic.fill(0)
             return
         }
-        let horizon = SCREEN_H / 2 + Math.tan(cameraPitch) * zoom
+        // (in the 3D picture's own pixels)
+        let horizon = RH / 2 + Math.tan(cameraPitch) * rzoom
         // solid near the horizon and high up; a fine blend only in between
-        let span = SCREEN_H * 0.45
-        for (let y = 0; y < SCREEN_H; y++) {
+        let span = RH * 0.45
+        for (let y = 0; y < RH; y++) {
             let t = ((horizon - y) / span - 0.12) / 0.88
-            if (t <= 0.03) framebuffer.fillRect(0, y, SCREEN_W, 1, skyLow)
-            else if (t >= 0.97) framebuffer.fillRect(0, y, SCREEN_W, 1, skyTop)
+            if (t <= 0.03) pic.fillRect(0, y, RW, 1, skyLow)
+            else if (t >= 0.97) pic.fillRect(0, y, RW, 1, skyTop)
             else {
                 let row = (y & 3) << 2
-                for (let x = 0; x < SCREEN_W; x++) framebuffer.setPixel(x, y, BAYER[row + (x & 3)] < t ? skyTop : skyLow)
+                for (let x = 0; x < RW; x++) pic.setPixel(x, y, BAYER[row + (x & 3)] < t ? skyTop : skyLow)
             }
         }
     }
@@ -2385,7 +2726,7 @@ namespace Arcade3D {
      */
     //% block="3D soft corner shadows $on || strength $strength" blockId=arcade3d_corner_shadows
     //% on.shadow=toggleOnOff on.defl=true strength.defl=5
-    //% group="Look" weight=92
+    //% group="Graphics" weight=84
     export function setCornerShadows(on: boolean, strength?: number) {
         if (strength == undefined) strength = 5
         const before = cornerShade > 0
@@ -2406,18 +2747,24 @@ namespace Arcade3D {
     // (1/distance changes evenly across a flat face, so a jump is an edge).
     function drawOutlines() {
         if (!outlineOn || !faceIds) return
-        let d = depthBuffer
+        let d = depth
+        if (!d) return
+        const st = depthStamp
         for (let y = 1; y < RH - 1; y++) {
             let at = y * RW + 1
             for (let x = 1; x < RW - 1; x++) {
-                let here = d.getNumber(NumberFormat.UInt16LE, at << 1)
+                let here = d[at] - st
                 if (here > 0) {
                     let id = faceIds[at]
                     let line = false
-                    let l = d.getNumber(NumberFormat.UInt16LE, (at - 1) << 1)
-                    let r = d.getNumber(NumberFormat.UInt16LE, (at + 1) << 1)
-                    let u = d.getNumber(NumberFormat.UInt16LE, (at - RW) << 1)
-                    let b = d.getNumber(NumberFormat.UInt16LE, (at + RW) << 1)
+                    let l = d[at - 1] - st
+                    let r = d[at + 1] - st
+                    let u = d[at - RW] - st
+                    let b = d[at + RW] - st
+                    if (l < 0) l = 0
+                    if (r < 0) r = 0
+                    if (u < 0) u = 0
+                    if (b < 0) b = 0
                     // another face next to it, and this one is the nearer
                     if ((faceIds[at + 1] != id && here >= r) || (faceIds[at - 1] != id && here > l)
                         || (faceIds[at + RW] != id && here >= b) || (faceIds[at - RW] != id && here > u)) line = true
@@ -2432,12 +2779,11 @@ namespace Arcade3D {
                     if (line) {
                         let c = outlineColor
                         if (outlineSoft) {
-                            c = framebuffer.getPixel(x * px, y * px)
+                            c = pic.getPixel(x, y)
                             c = darkOf[darkOf[c]]
                             if (c == 0) c = outlineColor
                         }
-                        if (px == 1) framebuffer.setPixel(x, y, c)
-                        else framebuffer.fillRect(x * px, y * px, px, px, c)
+                        pic.setPixel(x, y, c)
                     }
                 }
                 at++
@@ -2488,7 +2834,7 @@ namespace Arcade3D {
     /** Thin lines where faces meet and around everything, like a clean drawing. */
     //% block="3D outline edges $on in colour $color" blockId=arcade3d_outlines
     //% on.shadow=toggleOnOff on.defl=true color.shadow=colorindexpicker color.defl=15
-    //% group="Look" weight=90
+    //% group="Graphics" weight=82
     export function setOutlines(on: boolean, color: number) {
         outlineOn = on
         outlineColor = clamp(Math.floor(color), 1, 15)
@@ -2501,7 +2847,7 @@ namespace Arcade3D {
      * is its face's own colour, two shades darker, so borders look smoother.
      */
     //% block="3D outline style $style" blockId=arcade3d_outline_style
-    //% group="Look" weight=89
+    //% group="Graphics" weight=80
     export function setOutlineStyle(style: OutlineStyle3D) {
         outlineSoft = style == OutlineStyle3D.Soft
         changed = true
@@ -2579,9 +2925,10 @@ namespace Arcade3D {
      */
     //% block="3D picture quality $level" blockId=arcade3d_quality_slider
     //% level.min=1 level.max=5 level.defl=4
-    //% group="Look" weight=111
+    //% group="Graphics" weight=120
     export function setQuality(level: number) {
         quality = clamp(Math.round(level), 1, 5)
+        forgetMeasurements()
         setGraphics(quality <= 2 ? Quality3D.Fast : Quality3D.Sharp)
         setOutlines(quality >= 2, outlineColor)
         setCornerShadows(quality >= 2, quality == 5 ? 7 : 6)
@@ -2622,9 +2969,7 @@ namespace Arcade3D {
                 lastFrame = game.runtime()
                 if (running && tmSync) syncStep()
                 if (running) tickPhysics()
-                if (changed && running && mode == RenderMode.ThreeD) {
-                    render()
-                }
+                engineFrame()
             })
         }
 
@@ -2990,6 +3335,34 @@ namespace Arcade3D {
  * Places: x goes right, y goes up, z goes forward. One block is 1 big.
  * Directions are in degrees: 0 = forward (z), 90 = right (x).
  */
+
+enum HDPreset3D {
+    //% block="speed"
+    Speed,
+    //% block="balanced"
+    Balanced,
+    //% block="sharp"
+    Sharp
+}
+
+enum Resolution3D {
+    //% block="1080p HD (1920x1080)"
+    P1080,
+    //% block="720p (1280x720 screen)"
+    P720,
+    //% block="540p (960x540)"
+    P540,
+    //% block="360p (640x360)"
+    P360,
+    //% block="270p (480x270)"
+    P270,
+    //% block="180p (320x180)"
+    P180,
+    //% block="135p (240x135)"
+    P135,
+    //% block="90p (160x90, fastest)"
+    P90
+}
 
 enum OutlineStyle3D {
     //% block="sharp"
