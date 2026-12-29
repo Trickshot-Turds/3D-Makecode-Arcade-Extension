@@ -1,5 +1,12 @@
 /**
- * 3DArcade 0.17.0 - extension source only
+ * 3DArcade 0.18.0 - extension source only
+ *
+ * 0.18.0:
+ * - The sky is drawn at the full screen resolution (a fine, smooth blend on HD
+ *   screens), from a small ready-made strip, so it costs almost nothing
+ * - Placing or removing blocks no longer makes the FPS goal jump to big pixels
+ *   (the frame that rebuilds the world is not counted)
+ * - The FPS goal changes the pixel size one step at a time: no big jumps
  *
  * 0.17.0:
  * - Faster everywhere: the depth of each pixel is kept in a plain list that never
@@ -708,6 +715,7 @@ namespace Arcade3D {
     let skyOn = false
     let skyTop = 9
     let skyLow = 1
+    let skyMid = 0              // 0: two colours
 
     // Camera
     let cameraX = 8
@@ -819,8 +827,8 @@ namespace Arcade3D {
 
     /**
      * One block for an HD game: picture quality, resolution and an FPS goal that fit
-     * together. Speed: plain look, big pixels, as fast as it gets. Balanced: nice look,
-     * 270p while moving, sharp when still. Sharp: full 1080p when still, big pixels while moving.
+     * together. Speed: plain look, 135p, as fast as it gets. Balanced: nice look, 270p
+     * when still, 135p while moving. Sharp: full 1080p when still, 135p while moving.
      */
     //% block="3D HD preset $preset" blockId=arcade3d_hd_preset
     //% group="Graphics" weight=119
@@ -834,7 +842,8 @@ namespace Arcade3D {
             setResolution(Resolution3D.P270)
             setFpsGoal(20)
         } else {
-            setQuality(4)
+            // (quality 3: quality 4's exact shadows make moving 4 times slower at 1080p)
+            setQuality(3)
             setResolution(Resolution3D.P1080)
             setFpsGoal(15)
         }
@@ -926,14 +935,17 @@ namespace Arcade3D {
     //% group="Graphics" weight=110
     export function setFpsGoal(fps: number, biggest: number = 0) {
         fps = Math.max(0, Math.min(120, Math.round(fps)))
-        // 0: for the screen (a picture never smaller than about 160 wide)
-        autoMaxPx = biggest > 0 ? clamp(Math.round(biggest), 1, 12) : clamp(Math.max(4, Math.idiv(SCREEN_W, 160)), 1, 12)
+        // 0: for the screen (while moving, never smaller than about 240 wide: bigger pixels look bad)
+        autoMaxPx = biggest > 0 ? clamp(Math.round(biggest), 1, 12) : clamp(Math.max(2, Math.idiv(SCREEN_W, 240)), 1, 12)
         if (fps == targetFps) return
         targetFps = fps
         autoWait = 0
         movePx = 0
         forgetMeasurements()
         if (!targetFps) usePixels(basePx)
+        // start with big pixels: the first picture is never a slow sharp one (a 1080p picture
+        // takes seconds); it only goes sharper when that is fast enough
+        else if (px == basePx && fitPixel(autoMaxPx) > basePx) usePixels(fitPixel(autoMaxPx))
     }
 
     /** With an FPS goal: when nothing moves, draw one sharp picture (the size you set). */
@@ -992,6 +1004,7 @@ namespace Arcade3D {
     let renderAt: number[] = []
     let countAt: number[] = []  // how many frames were measured at each size
     let skipNext = 0            // the first picture after a size change is slow (buffers): not measured
+    let meshRebuilt = false     // this picture also rebuilt part of the world (slow, not typical)
     let sinceForget = 0
 
     function forgetMeasurements() {
@@ -1026,6 +1039,8 @@ namespace Arcade3D {
         if (!lastRenderAt || now - lastRenderAt > 300) skipNext = Math.max(skipNext, 2)
         const gap = lastRenderAt && now - lastRenderAt < 1000 ? now - lastRenderAt : 0
         lastRenderAt = now
+        // a picture that rebuilt blocks (you placed or removed some) is slow once: not counted
+        if (meshRebuilt) { meshRebuilt = false; return }
         // far too slow (one picture takes 3 frames of the goal or more): don't wait to
         // measure, go straight to pixels that should be fast enough
         if (targetFps > 0 && ms > 3000 / targetFps && px < autoMaxPx) {
@@ -1074,7 +1089,11 @@ namespace Arcade3D {
         // 1.4 times the frames); if the rest of the game is the slow part, stay sharp
         if (!pick) pick = bestG * 1.4 < predictGap(basePx) ? bestP : basePx
         if (pick != px) {
-            usePixels(pick)
+            // one step at a time, so the picture changes gently
+            let step = px
+            if (pick > px) { step = px + 1; while (step < pick && fitPixel(step) != step) step++ }
+            else { step = px - 1; while (step > pick && fitPixel(step) != step) step-- }
+            usePixels(step)
             skipNext = 1
             autoWait = 3
         }
@@ -2542,6 +2561,7 @@ namespace Arcade3D {
                 for (let sign = -1; sign <= 1; sign += 2)
                     renderGreedyDirection(p, p.mesh, axis, sign, p.x, p.x + 7, p.y, p.y + 7, p.z, p.z + 7)
             p.dirty = false
+            meshRebuilt = true
         }
         dirty = false
         for (let p of chunks) {
@@ -2687,8 +2707,11 @@ namespace Arcade3D {
             if (!screenDrawer) {
                 screenDrawer = true
                 scene.createRenderable(-1000, function (target: Image, camera: scene.Camera) {
-                    if (running && mode == RenderMode.ThreeD && pic != framebuffer)
-                        target.blit(0, 0, SCREEN_W, SCREEN_H, pic, 0, 0, RW, RH, false, false)
+                    if (running && mode == RenderMode.ThreeD && pic != framebuffer) {
+                        // the sky at full resolution, then the 3D picture over it (its sky is see-through)
+                        if (skyOn) drawSkyOn(target)
+                        target.blit(0, 0, SCREEN_W, SCREEN_H, pic, 0, 0, RW, RH, skyOn, false)
+                    }
                 })
             }
             // (asking Arcade for the background would make a new full-size one)
@@ -2699,25 +2722,55 @@ namespace Arcade3D {
         }
     }
 
-    // A smooth gradient from skyTop high up to skyLow at the horizon
+    // A smooth gradient from skyTop high up to skyLow at the horizon.
+    // It is drawn at the full screen resolution (a fine blend on HD screens): only the
+    // blended band needs pixels, from a ready-made strip 16 pixels wide that is copied
+    // across the screen; above and below it are plain fills.
+    let skyStrip: Image = null
+    let skyStripKey = -1
+    let skyBandTop = 0          // where the band starts, from the horizon (in screen pixels)
+
+    function makeSkyStrip() {
+        const span = SCREEN_H * 0.45
+        const key = (skyTop * 16 + skyLow) * 16 + skyMid
+        if (skyStrip && key == skyStripKey) return
+        skyStripKey = key
+        // t goes from 0.03 to 0.97 between these two heights above the horizon
+        const above0 = span * (0.12 + 0.88 * 0.97), above1 = span * (0.12 + 0.88 * 0.03)
+        skyBandTop = Math.ceil(above0)
+        const h = Math.max(1, skyBandTop - Math.floor(above1))
+        skyStrip = image.create(16, h)
+        for (let r = 0; r < h; r++) {
+            const t = ((skyBandTop - r) / span - 0.12) / 0.88
+            const row = (r & 3) << 2
+            // two colours, or low -> middle -> top
+            let a = skyLow, b = skyTop, k = t
+            if (skyMid) {
+                if (t < 0.5) { b = skyMid; k = t * 2 }
+                else { a = skyMid; k = (t - 0.5) * 2 }
+            }
+            for (let x = 0; x < 16; x++) skyStrip.setPixel(x, r, BAYER[row + (x & 3)] < k ? b : a)
+        }
+    }
+
+    // the sky on a whole screen-size image (the screen itself, or the full-size picture)
+    function drawSkyOn(target: Image) {
+        makeSkyStrip()
+        const horizon = Math.round(SCREEN_H / 2 + Math.tan(cameraPitch) * zoom)
+        const y0 = horizon - skyBandTop, y1 = y0 + skyStrip.height
+        if (y0 > 0) target.fillRect(0, 0, SCREEN_W, Math.min(SCREEN_H, y0), skyTop)
+        if (y1 > 0 && y0 < SCREEN_H) for (let x = 0; x < SCREEN_W; x += 16) target.drawImage(skyStrip, x, y0)
+        if (y1 < SCREEN_H) target.fillRect(0, Math.max(0, y1), SCREEN_W, SCREEN_H - Math.max(0, y1), skyLow)
+    }
+
     function drawSky() {
         if (!skyOn) {
             pic.fill(0)
             return
         }
-        // (in the 3D picture's own pixels)
-        let horizon = RH / 2 + Math.tan(cameraPitch) * rzoom
-        // solid near the horizon and high up; a fine blend only in between
-        let span = RH * 0.45
-        for (let y = 0; y < RH; y++) {
-            let t = ((horizon - y) / span - 0.12) / 0.88
-            if (t <= 0.03) pic.fillRect(0, y, RW, 1, skyLow)
-            else if (t >= 0.97) pic.fillRect(0, y, RW, 1, skyTop)
-            else {
-                let row = (y & 3) << 2
-                for (let x = 0; x < RW; x++) pic.setPixel(x, y, BAYER[row + (x & 3)] < t ? skyTop : skyLow)
-            }
-        }
+        // with bigger pixels the sky is drawn on the screen (sharp), so here it stays see-through
+        if (pic != framebuffer) pic.fill(0)
+        else drawSkyOn(pic)
     }
 
     /**
@@ -2795,14 +2848,19 @@ namespace Arcade3D {
     // THE LOOK: SKY, FOG, OUTLINES
     // ==================================================
 
-    /** The sky fades from one colour high up to another at the horizon. */
-    //% block="3D sky from $top at the top to $low at the horizon" blockId=arcade3d_sky
+    /**
+     * The sky fades from one colour high up to another at the horizon. With a
+     * middle colour it fades through three colours (richer, best on HD screens).
+     */
+    //% block="3D sky from $top at the top to $low at the horizon || through $middle" blockId=arcade3d_sky
     //% top.shadow=colorindexpicker top.defl=8 low.shadow=colorindexpicker low.defl=9
+    //% middle.shadow=colorindexpicker middle.defl=0
     //% group="Look" weight=100
-    export function setSky(top: number, low: number) {
+    export function setSky(top: number, low: number, middle: number = 0) {
         skyOn = true
         skyTop = clamp(Math.floor(top), 1, 15)
         skyLow = clamp(Math.floor(low), 1, 15)
+        skyMid = middle > 0 ? clamp(Math.floor(middle), 1, 15) : 0
         if (fogOn) fogColor = skyLow
         changed = true
     }
@@ -2907,9 +2965,9 @@ namespace Arcade3D {
     //% block="3D light like $kind" blockId=arcade3d_light_preset
     //% group="Look" weight=109
     export function setLightPreset(kind: Light3D) {
-        if (kind == Light3D.Day) { setSun(220, 55); setLight(65, 40, 55, 60); setSky(9, 1) }
-        else if (kind == Light3D.Morning) { setSun(90, 18); setLight(75, 35, 65, 60); setSky(9, 3) }
-        else if (kind == Light3D.Evening) { setSun(270, 12); setLight(70, 30, 70, 65); setSky(8, 4) }
+        if (kind == Light3D.Day) { setSun(220, 55); setLight(65, 40, 55, 60); setSky(8, 1, 9) }
+        else if (kind == Light3D.Morning) { setSun(90, 18); setLight(75, 35, 65, 60); setSky(9, 3, 1) }
+        else if (kind == Light3D.Evening) { setSun(270, 12); setLight(70, 30, 70, 65); setSky(8, 4, 3) }
         else if (kind == Light3D.Night) { setSun(160, 40); setLight(30, 18, 60, 70); setSky(15, 8) }
         else if (kind == Light3D.Cave) { setSun(0, 90); setLight(0, 40, 0, 90); setSky(15, 12) }
         else { setSun(200, 60); setLight(45, 60, 35, 50); setSky(1, 13) }

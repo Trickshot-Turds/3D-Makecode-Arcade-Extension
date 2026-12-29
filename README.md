@@ -131,9 +131,12 @@ namespace userconfig {
 
 | Preset | While moving | When still |
 |---|---|---|
-| speed | about 23 fps (big pixels, plain look) | 240x135 |
-| balanced | about 18 fps | 480x270, nice look |
-| sharp | about 15 fps (big pixels) | **full 1920x1080**, detailed look |
+| speed | about 18 fps, 240x135, plain look | 240x135 |
+| balanced | about 14 fps, 240x135 | 480x270, nice look |
+| sharp | about 13 fps, 240x135 | **full 1920x1080** (drawing it takes about 2 seconds, once, each time you stop) |
+
+The sky is always drawn at the full 1920x1080, so it stays smooth even while the 3D picture
+uses bigger pixels.
 
 (Measured in the simulator with a world of 70 towers; a small scene is faster.)
 
@@ -268,6 +271,17 @@ Note: quality does not change the size of the screen. For the sharpest picture u
 Shadows: blocks and smooth shapes cast shadows on the ground and on each other.
 
 ---
+
+## What's new in 0.18
+
+- **A smooth HD sky**: the sky is drawn at the full screen resolution with a fine blend, also while
+  the 3D picture uses bigger pixels. `3D sky from [top] to [horizon] || through [middle]` can fade
+  through three colours; the day, morning and evening light presets use this.
+- **Placing blocks looks calm**: the frame that rebuilds the world after you place or remove a block
+  is no longer counted by the FPS goal, so the picture doesn't jump to big pixels.
+- **Gentler movement**: the FPS goal changes the pixel size one step at a time, never makes the
+  moving picture smaller than about 240 pixels wide, and starts with big pixels, so a 1080p game
+  doesn't wait seconds for its first picture.
 
 ## What's new in 0.17
 
