@@ -1,5 +1,20 @@
 /**
- * 3DArcade 0.18.0 - extension source only
+ * 3DArcade 0.19.0 - extension source only
+ *
+ * 0.19.0: insane graphics
+ * - Light that follows where you look: shiny surfaces get highlights that
+ *   move as the camera moves (block "3D shine"), stronger on metal, water
+ *   and glass
+ * - Lamps: put lights anywhere ("add 3D light"), move them, take them away;
+ *   they light the blocks and things around them in a soft pool
+ * - Day and night: the sun moves across the sky, the sky and light change
+ *   with the time of day, and every shadow follows the sun
+ * - Things cast shadows on the ground that move with them and with the sun,
+ *   shaped like the thing itself; things are lit by the real sun now
+ * - Neon outlines (glowing lines in each face's own colour or one colour),
+ *   a vector look (dark faces, neon lines, like an old vector arcade game)
+ *   and crisp edges (thin outlines even with big 3D pixels)
+ * - Picture quality 6: "insane" (everything on)
  *
  * 0.18.0:
  * - The sky is drawn at the full screen resolution (a fine, smooth blend on HD
@@ -219,6 +234,10 @@ namespace Arcade3D {
     const DARK_3D = [0, 13, 14, 2, 14, 4, 10, 6, 12, 8, 15, 12, 15, 11, 12, 15]
     const DARK_CLASSIC = [0, 13, 14, 10, 14, 4, 8, 6, 12, 8, 12, 12, 15, 11, 12, 15]
     export let darkOf = DARK_CLASSIC
+    // and a step lighter (for highlights and lamps)
+    const LIGHT_3D = [0, 1, 3, 1, 5, 1, 7, 1, 9, 1, 6, 13, 11, 1, 4, 12]
+    const LIGHT_CLASSIC = [0, 1, 3, 1, 5, 1, 7, 1, 9, 1, 3, 13, 11, 1, 4, 12]
+    export let lightOf = LIGHT_CLASSIC
     let colors3D = false
 
     /**
@@ -231,6 +250,7 @@ namespace Arcade3D {
     export function setColors(kind: Colors3D) {
         colors3D = kind == Colors3D.Nature
         darkOf = colors3D ? DARK_3D : DARK_CLASSIC
+        lightOf = colors3D ? LIGHT_3D : LIGHT_CLASSIC
         image.setPalette(colors3D ? PALETTE_3D : PALETTE_CLASSIC)
         lightVersion++
         changed = true
@@ -256,6 +276,7 @@ namespace Arcade3D {
         mesh: number[]      // cached greedy rectangles, 10 numbers each
         looks: number[]     // the colours of the rectangles, 8 numbers each
         lookVersion: number
+        sunVersion: number  // the sun its shadows were made for
         dirty: boolean      // blocks changed since the mesh was built
         constructor(x: number, y: number, z: number) {
             this.x = x
@@ -265,6 +286,7 @@ namespace Arcade3D {
             this.mesh = []
             this.looks = []
             this.lookVersion = -1
+            this.sunVersion = -1
             this.dirty = true
             this.cells = control.createBuffer(512)
         }
@@ -316,6 +338,7 @@ namespace Arcade3D {
     // -1: find out, 0: light, 1: shadow
     let knownShadow = -1
     let lastBrightness = 1
+    let lastLit = false         // the last face shaded is in the sun
     // no block is higher than this
     let worldTop = -100000
     let artShadow = 15
@@ -694,6 +717,27 @@ namespace Arcade3D {
     let outlineColor = 15
     // soft: a line is the face's own colour, two shades darker
     let outlineSoft = false
+    // neon: glowing lines in each face's own colour (or neonColor, if not 0)
+    let neonOn = false
+    let neonColor = 0
+    // crisp: with big 3D pixels the lines are still 1 screen pixel thin
+    let crispEdges = false
+    let edgeBuf: Buffer = null      // which sides of each 3D pixel have a line (crisp and neon)
+    let edgeCol: Buffer = null      // and in which colour
+    // SHINE AND LAMPS
+    let shine = 0                   // 0..1: highlights where the sun reflects towards the camera
+    let lampX: number[] = [], lampY: number[] = [], lampZ: number[] = [], lampR: number[] = [], lampP: number[] = []
+    let lampCount = 0               // lamps that are on
+    let fineLight = false           // big faces are lit in small pieces (a round pool of light)
+    // DAY AND NIGHT
+    let dayLength = 0               // seconds for a whole day (0: the sun stays where it is)
+    let dayClock = 0.42             // 0 midnight, 0.25 sunrise, 0.5 noon, 0.75 sunset
+    let dayLast = 0
+    let dayNext = 0
+    let sunVersion = 0              // grows when the sun moves: shadows are made again
+    let shadowRefresh = 3           // parts of the world whose shadows follow the sun each picture
+    // THINGS' SHADOWS
+    let thingShadows = true
     // which face each pixel shows (for the outlines), one byte per pixel
     let faceIds: Buffer = null
     let faceId = 1
@@ -1102,6 +1146,7 @@ namespace Arcade3D {
     // the engine's loop: draws when something changed; sharp again when the view stops
     function engineFrame() {
         if (!running || mode != RenderMode.ThreeD) return
+        updateDay()
         if (changed) {
             stillSince = 0
             if (movePx && targetFps > 0) { usePixels(movePx); movePx = 0; skipNext = 1 }
@@ -1316,6 +1361,13 @@ namespace Arcade3D {
             materialTextures[i] = TextureStyle.Solid
             materialScales[i] = 4
         }
+    }
+
+    // a material's own colour: the first of its shades, if it has them
+    function baseColor(material: number): number {
+        const ramp = materialRamps[slot(material)]
+        if (ramp && ramp.length > 0) return ramp[0]
+        return getMaterialColor(material)
     }
 
     function getMaterialColor(material: number): number {
@@ -1650,6 +1702,7 @@ namespace Arcade3D {
         if (outlineOn) {
             if (!faceIds || faceIds.length != RW * RH) faceIds = control.createBuffer(RW * RH)
             else faceIds.fill(0)
+            if (neonOn && (!neonBuf || neonBuf.length != RW * RH)) neonBuf = control.createBuffer(RW * RH)
         }
     }
 
@@ -1667,11 +1720,22 @@ namespace Arcade3D {
     // how dark each corner is (soft corner shadows), used when aoFace is on
     let cW = [0, 0, 0, 0]
     let aoFace = false
+    // how much lighter each corner is (shine and lamps), used when glowFace is on:
+    // 1 = one shade lighter everywhere, 2 = two shades
+    let cH = [0, 0, 0, 0]
+    let glowFace = false
+    // a shadow on whatever is already drawn: pixels get darker (things' shadows)
+    let decal = false
+    let decalTwice = false
+    // the neon colour of the face being drawn (-1: its own colour)
+    let faceNeon = -1
+    let neonBuf: Buffer = null      // the neon colour of each pixel, for neon outlines
+    let vectorLook = false
     // pictures in a deep shadow: this share of pixels is one shade darker
     let dimMix = 0
     // corners as the camera sees them, and after cutting
     let eX = [0, 0, 0, 0], eY = [0, 0, 0, 0], eZ = [0, 0, 0, 0]
-    let sX = [0, 0, 0, 0, 0, 0], sY = [0, 0, 0, 0, 0, 0], sI = [0, 0, 0, 0, 0, 0], sU = [0, 0, 0, 0, 0, 0], sV = [0, 0, 0, 0, 0, 0], sW = [0, 0, 0, 0, 0, 0]
+    let sX = [0, 0, 0, 0, 0, 0], sY = [0, 0, 0, 0, 0, 0], sI = [0, 0, 0, 0, 0, 0], sU = [0, 0, 0, 0, 0, 0], sV = [0, 0, 0, 0, 0, 0], sW = [0, 0, 0, 0, 0, 0], sH = [0, 0, 0, 0, 0, 0]
     let spanL: number[] = []
     let spanR: number[] = []
     for (let i = 0; i < SCREEN_H; i++) {
@@ -1682,6 +1746,18 @@ namespace Arcade3D {
     const SEAM = 0.06
 
     function fillQuad(color: number) {
+        // neon outlines take the face's own colour; the vector look draws faces almost black
+        let nc = faceNeon >= 0 ? faceNeon : color
+        faceNeon = -1
+        if (vectorLook && !decal && !cutout) {
+            color = darkOf[darkOf[darkOf[color]]]
+            activeTile = null
+            activeTexture = TextureStyle.Solid
+            smoothRamp = null
+            shadeMix = 0
+            aoFace = false
+            glowFace = false
+        }
         let near = 0
         for (let i = 0; i < 4; i++) {
             let dx = cX[i] - cameraX, dy = cY[i] - cameraY, dz = cZ[i] - cameraZ
@@ -1722,6 +1798,7 @@ namespace Arcade3D {
                 sU[n] = (cU[k] + (cU[i] - cU[k]) * t) * iz
                 sV[n] = (cV[k] + (cV[i] - cV[k]) * t) * iz
                 sW[n] = (cW[k] + (cW[i] - cW[k]) * t) * iz
+                sH[n] = (cH[k] + (cH[i] - cH[k]) * t) * iz
                 n++
             }
             if (zb >= NEAR_PLANE) {
@@ -1732,6 +1809,7 @@ namespace Arcade3D {
                 sU[n] = cU[i] * iz
                 sV[n] = cV[i] * iz
                 sW[n] = cW[i] * iz
+                sH[n] = cH[i] * iz
                 n++
             }
         }
@@ -1800,12 +1878,41 @@ namespace Arcade3D {
 
         let plain = activeTexture == TextureStyle.Solid && !activeTile
         let ids = outlineOn ? faceIds : null
+        let nb = outlineOn && neonOn ? neonBuf : null
+        if (decal) {
+            // a shadow: whatever is already there gets darker (once: the depth is taken)
+            const twice = decalTwice
+            for (let y = top; y <= low; y++) {
+                let l = Math.ceil(spanL[y] - 0.5 - SEAM), r = Math.floor(spanR[y] - 0.5 + SEAM)
+                if (l < 0) l = 0
+                if (r >= RW) r = RW - 1
+                if (l > r) continue
+                let at = y * RW + l
+                let z = Math.round((ix * (l + 0.5) + iy * (y + 0.5) + ic) * (DEPTH_SCALE * DEPTH_FIX))
+                for (let x = l; x <= r; x++) {
+                    let q = z >> 6
+                    if (q + depthStamp > depth[at]) {
+                        let old = pic.getPixel(x, y)
+                        if (old > 0) {
+                            old = darkOf[old]
+                            if (twice) old = darkOf[old]
+                            pic.setPixel(x, y, old)
+                            depth[at] = q + depthStamp
+                        }
+                    }
+                    at++
+                    z += dz
+                }
+            }
+            return
+        }
         let dep = depth, st = depthStamp
         let fid = faceId
         let ramp = smoothRamp
         let ao = aoFace
+        let gl = glowFace
         let dim = plain ? 0 : dimMix
-        if (plain && shadeMix <= 0 && fogMode == 0 && !ramp && !ao) {
+        if (plain && shadeMix <= 0 && fogMode == 0 && !ramp && !ao && !gl) {
             for (let y = top; y <= low; y++) {
                 let l = Math.ceil(spanL[y] - 0.5 - SEAM), r = Math.floor(spanR[y] - 0.5 + SEAM)
                 if (l < 0) l = 0
@@ -1820,6 +1927,7 @@ namespace Arcade3D {
                     if (q + st > dep[at]) {
                         dep[at] = q + st
                         if (ids) ids[at] = fid
+                        if (nb) nb[at] = nc
                         if (run < 0) run = x
                     } else if (run >= 0) {
                         pic.fillRect(run, y, x - run, 1, color)
@@ -1843,6 +1951,14 @@ namespace Arcade3D {
         qb = sV[best + 1] - sV[0]
         let vx = (qa * by - qb * ay) / det, vy = (ax * qb - bx * qa) / det
         let vc = sV[0] - vx * ox - vy * oy
+        let hx = 0, hy = 0, hc = 0
+        if (gl) {
+            qa = sH[best] - sH[0]
+            qb = sH[best + 1] - sH[0]
+            hx = (qa * by - qb * ay) / det
+            hy = (ax * qb - bx * qa) / det
+            hc = sH[0] - hx * ox - hy * oy
+        }
         let wx = 0, wy = 0, wc = 0
         if (ao) {
             qa = sW[best] - sW[0]
@@ -1868,6 +1984,7 @@ namespace Arcade3D {
             let uz = ux * (l + 0.5) + uy * (y + 0.5) + uc
             let vz = vx * (l + 0.5) + vy * (y + 0.5) + vc
             let wz = wx * (l + 0.5) + wy * (y + 0.5) + wc
+            let hz = hx * (l + 0.5) + hy * (y + 0.5) + hc
             let row = (y & 3) << 2
             for (let x = l; x <= r; x++) {
                 let q = z >> 6
@@ -1906,10 +2023,18 @@ namespace Arcade3D {
                         if (t < shadeAmount - 0.75) col = darkOf[darkOf[col]]
                         else if (t < shadeAmount) col = darkOf[col]
                     }
+                    // shine and lamps: lighter, more often where the light is strong
+                    if (gl && col > 0) {
+                        const g = hz / iz
+                        const t = BAYER[row + (x & 3)]
+                        if (t < g - 1) col = lightOf[lightOf[col]]
+                        else if (t < g) col = lightOf[col]
+                    }
                     if (col > 0) {
                         // fog thickens with distance: (distance - near) / (far - near)
                         if (fogging && BAYER[row + (x & 3)] < (DEPTH_SCALE / q - fogNear) * fogSpan / DEPTH_SCALE) col = fogColor
                         if (ids) ids[at] = fid
+                        if (nb) nb[at] = nc
                         dep[at] = q + st
                         pic.setPixel(x, y, col)
                     }
@@ -1920,6 +2045,7 @@ namespace Arcade3D {
                 uz += ux
                 vz += vx
                 wz += wx
+                hz += hx
             }
         }
     }
@@ -1957,6 +2083,73 @@ namespace Arcade3D {
         }
         faceId = idFromNormal(color)
         fillQuad(color)
+    }
+
+    // the outline around some points (x, z) on the ground, filled in
+    const hullIdx: number[] = []
+    export function _paintShadow(shadowPts: number[], n: number, y: number) {
+        // the lowest point first, then the others by angle around it (gift wrapping)
+        let start = 0
+        for (let i = 1; i < n; i++)
+            if (shadowPts[i * 2] < shadowPts[start * 2] || (shadowPts[i * 2] == shadowPts[start * 2] && shadowPts[i * 2 + 1] < shadowPts[start * 2 + 1])) start = i
+        let count = 0
+        let cur = start
+        do {
+            hullIdx[count++] = cur
+            let next = (cur + 1) % n
+            for (let i = 0; i < n; i++) {
+                const ax = shadowPts[next * 2] - shadowPts[cur * 2], az = shadowPts[next * 2 + 1] - shadowPts[cur * 2 + 1]
+                const bx = shadowPts[i * 2] - shadowPts[cur * 2], bz = shadowPts[i * 2 + 1] - shadowPts[cur * 2 + 1]
+                const cross = ax * bz - az * bx
+                if (cross < 0 || (cross == 0 && bx * bx + bz * bz > ax * ax + az * az)) next = i
+            }
+            cur = next
+        } while (cur != start && count < n)
+        if (count < 3) return
+        decal = true
+        decalTwice = shadowDark > 0.45
+        // a fan of 4-corner pieces from the first point
+        const x0 = shadowPts[hullIdx[0] * 2], z0 = shadowPts[hullIdx[0] * 2 + 1]
+        for (let i = 1; i < count - 1; i += 2) {
+            const i1 = hullIdx[i], i2 = hullIdx[i + 1], i3 = hullIdx[Math.min(i + 2, count - 1)]
+            cX[0] = x0; cY[0] = y; cZ[0] = z0
+            cX[1] = shadowPts[i1 * 2]; cY[1] = y; cZ[1] = shadowPts[i1 * 2 + 1]
+            cX[2] = shadowPts[i2 * 2]; cY[2] = y; cZ[2] = shadowPts[i2 * 2 + 1]
+            cX[3] = shadowPts[i3 * 2]; cY[3] = y; cZ[3] = shadowPts[i3 * 2 + 1]
+            fillQuad(1)
+        }
+        decal = false
+        decalTwice = false
+    }
+
+
+    // for the easy blocks' things: the light, as numbers
+    // [sun x, y, z, ambient, sun strength, shadows on (1/0), things' shadows on (1/0), shine or lamps on (1/0)]
+    const lightInfoOut = [0, 0, 0, 0, 0, 0, 0, 0]
+    export function _lightInfo(): number[] {
+        lightInfoOut[0] = sunX; lightInfoOut[1] = sunY; lightInfoOut[2] = sunZ
+        lightInfoOut[3] = ambientLight; lightInfoOut[4] = directionalStrength
+        lightInfoOut[5] = shadowsEnabled ? 1 : 0
+        lightInfoOut[6] = thingShadows ? 1 : 0
+        lightInfoOut[7] = shine > 0 || lampCount > 0 ? 1 : 0
+        return lightInfoOut
+    }
+
+    // a face of a thing, with shine and lamps on it, and its own colour for neon lines
+    export function _paintLitFace(p: number[], color: number, neon: number, nx: number, ny: number, nz: number, lit: boolean) {
+        activeTexture = TextureStyle.Solid
+        activeTile = null
+        shadeMix = 0
+        for (let i = 0; i < 4; i++) {
+            cX[i] = p[i * 3]
+            cY[i] = p[i * 3 + 1]
+            cZ[i] = p[i * 3 + 2]
+        }
+        if (shine > 0 || lampCount > 0) glowFace = glowCorners(nx, ny, nz, lit, 0.9)
+        faceId = idFromNormal(color)
+        faceNeon = neon
+        fillQuad(color)
+        glowFace = false
     }
 
     // An outline id from which way a face looks and its colour: faces that
@@ -2130,14 +2323,71 @@ namespace Arcade3D {
         let brightness = ambientLight +
             direct * directionalStrength
 
+        lastLit = direct > 0.05
         if (direct > 0 && (knownShadow < 0 ? isVoxelShadowed(x, y, z) : knownShadow == 1)) {
             brightness = ambientLight * (1 - shadowDark)
+            lastLit = false
         }
 
         brightness = clamp(brightness, 0.1, 1)
         lastBrightness = brightness
         artMix = materialArtShade[slot(material)] ? clamp((0.85 - brightness) / 0.5, 0, 1) * 0.35 : 0
         return colorForLight(material, brightness)
+    }
+
+    // How shiny a material is (highlights): metal, water and glass the most
+    function shininess(material: number): number {
+        if (material == METAL) return 1.4
+        if (material == WATER) return 1.6
+        if (material == GLASS) return 1.5
+        if (material == SNOW) return 0.8
+        if (material == GRASS || material == DIRT || material == LEAVES || material == SAND) return 0.12
+        return 0.6
+    }
+
+    // How much lighter a point of a face is (0 = not, 1 = a shade, 2 = two shades):
+    // the sun reflecting towards the camera (it moves when you look around),
+    // and every lamp near it
+    function glowAt(x: number, y: number, z: number, nx: number, ny: number, nz: number, lit: boolean, shiny: number): number {
+        let g = 0
+        if (shine > 0 && lit) {
+            let vx = cameraX - x, vy = cameraY - y, vz = cameraZ - z
+            let vl = Math.sqrt(vx * vx + vy * vy + vz * vz)
+            if (vl > 0.0001) {
+                let hx = vx / vl + sunX, hy = vy / vl + sunY, hz = vz / vl + sunZ
+                let hl = Math.sqrt(hx * hx + hy * hy + hz * hz)
+                let d = hl > 0.0001 ? (nx * hx + ny * hy + nz * hz) / hl : 0
+                if (d > 0.85) {
+                    let p = d * d
+                    p *= p; p *= p; p *= p; p *= p; p *= p  // d to the 64th: a small, bright spot
+                    g += p * shine * shiny * 2.4
+                }
+            }
+        }
+        for (let i = 0; i < lampX.length; i++) {
+            const r = lampR[i]
+            if (r <= 0 || lampP[i] <= 0) continue
+            const dx = lampX[i] - x, dy = lampY[i] - y, dz = lampZ[i] - z
+            const d2 = dx * dx + dy * dy + dz * dz
+            if (d2 >= r * r) continue
+            const d = Math.sqrt(d2)
+            let f = 1 - d / r
+            f *= f
+            const facing = d > 0.0001 ? (nx * dx + ny * dy + nz * dz) / d : 1
+            if (facing > -0.2) g += f * lampP[i] * (0.35 + 0.65 * Math.max(0, facing)) * 2.2
+        }
+        return g > 1.8 ? 1.8 : g
+    }
+
+    // Sets the lightness of the 4 corners now in cX/cY/cZ; true if any are lit
+    function glowCorners(nx: number, ny: number, nz: number, lit: boolean, shiny: number): boolean {
+        let most = 0
+        for (let i = 0; i < 4; i++) {
+            const g = glowAt(cX[i], cY[i], cZ[i], nx, ny, nz, lit, shiny)
+            cH[i] = g
+            if (g > most) most = g
+        }
+        return most > 0.04
     }
 
     // The colour of a material at this brightness (0.1 to 1), with its shades
@@ -2208,6 +2458,7 @@ namespace Arcade3D {
         z: number
     ) {
         lightVersion++
+        sunVersion++
         if (exactShadows) for (let p of chunks) p.dirty = true
         changed = true
         let length = Math.sqrt(x * x + y * y + z * z)
@@ -2217,6 +2468,54 @@ namespace Arcade3D {
             sunY = y / length
             sunZ = z / length
         }
+    }
+
+    // The sun moves a little: the light changes at once, the shadows follow
+    // over the next pictures (a few parts of the world at a time)
+    function moveSun(x: number, y: number, z: number) {
+        let length = Math.sqrt(x * x + y * y + z * z)
+        if (length <= 0) return
+        sunX = x / length
+        sunY = y / length
+        sunZ = z / length
+        lightVersion++
+        sunVersion++
+        changed = true
+    }
+
+    // ---------------- DAY AND NIGHT ----------------
+    // sky colours [top, horizon] at night, at sunrise/sunset and by day
+    function applyTimeOfDay(instant: boolean) {
+        const a = (dayClock - 0.25) * 2 * Math.PI       // 0 at sunrise, PI at sunset
+        const high = Math.sin(a)                         // -1 midnight, 1 noon
+        const day = clamp(high * 3 + 0.15, 0, 1)         // how much daylight
+        const edge = clamp(1 - Math.abs(high) * 4, 0, 1) // near sunrise or sunset
+        // the sun by day, the moon by night (from the other side, dimmer)
+        let sx = Math.cos(a), sy = Math.abs(high), sz = 0.4
+        if (high < 0) sx = -sx
+        if (sy < 0.12) sy = 0.12
+        if (instant) setSunDirection(sx, sy, sz)
+        else moveSun(sx, sy, sz)
+        directionalStrength = 0.18 + 0.52 * day
+        ambientLight = 0.14 + 0.28 * day
+        // the sky: night, then red-orange at the edge of day, then blue
+        if (day < 0.2) setSky(15, 8)
+        else if (edge > 0.5) setSky(8, high > 0 && dayClock < 0.5 ? 3 : 4, 9)
+        else setSky(8, 1, 9)
+        if (fogOn) fogColor = skyLow
+    }
+
+    function updateDay() {
+        if (dayLength <= 0) return
+        const now = game.runtime()
+        if (now < dayNext) return
+        // 10 times a second is smooth enough for the sun, and keeps the work down
+        const dt = (now - dayLast) / 1000
+        dayLast = now
+        dayNext = now + 100
+        if (dt > 1) return
+        dayClock = (dayClock + dt / dayLength) % 1
+        applyTimeOfDay(false)
     }
 
     //% block="block shadows $enabled"
@@ -2551,6 +2850,17 @@ namespace Arcade3D {
     }
 
     function renderGreedyWorld() {
+        // the sun moved a little (day and night): a few parts of the world get
+        // their shadows made again each picture, so they follow it smoothly
+        let following: Chunk[] = []
+        if (exactShadows) {
+            for (let p of chunks) {
+                if (p.dirty || p.sunVersion == sunVersion) continue
+                p.dirty = true
+                following.push(p)
+                if (following.length >= shadowRefresh) break
+            }
+        }
         // only chunks whose blocks changed get a new mesh
         for (let p of chunks) {
             if (!p.dirty) continue
@@ -2561,8 +2871,12 @@ namespace Arcade3D {
                 for (let sign = -1; sign <= 1; sign += 2)
                     renderGreedyDirection(p, p.mesh, axis, sign, p.x, p.x + 7, p.y, p.y + 7, p.z, p.z + 7)
             p.dirty = false
-            meshRebuilt = true
+            p.sunVersion = sunVersion
+            // (following the sun is every picture's work: it does not count as a rebuild)
+            if (following.indexOf(p) < 0) meshRebuilt = true
         }
+        // more shadows still to catch up with the sun: draw again next time
+        if (following.length >= shadowRefresh) changed = true
         dirty = false
         for (let p of chunks) {
             if (boxOn && (p.x > boxX2 || p.x + 7 < boxX1 || p.y > boxY2 || p.y + 7 < boxY1 || p.z > boxZ2 || p.z + 7 < boxZ1)) continue
@@ -2582,9 +2896,9 @@ namespace Arcade3D {
                 for (let i = 0; i < m.length; i += 10) lookAt(m, i, p.looks)
             }
             let look = p.looks
-            let k = -9
+            let k = -LOOK_SIZE
             for (let i = 0; i < m.length; i += 10) {
-                k += 9
+                k += LOOK_SIZE
                 let axis = m[i]
                 let plane = m[i + 2]
                 if (((axis == 0 ? cameraX : (axis == 1 ? cameraY : cameraZ)) - plane) * m[i + 1] <= 0) continue
@@ -2602,40 +2916,99 @@ namespace Arcade3D {
                 texLight = look[k + 7]
                 dimMix = look[k + 8]
                 faceId = 1 + ((axis * 2 + (m[i + 1] > 0 ? 1 : 0)) * 41 + s * 7) % 254
-                if (axis == 0) {
-                    cX[0] = plane; cX[1] = plane; cX[2] = plane; cX[3] = plane
-                    cY[0] = u; cY[1] = u2; cY[2] = u2; cY[3] = u
-                    cZ[0] = v; cZ[1] = v; cZ[2] = v2; cZ[3] = v2
-                    cU[0] = v; cU[1] = v; cU[2] = v2; cU[3] = v2
-                    cV[0] = -u; cV[1] = -u2; cV[2] = -u2; cV[3] = -u
-                } else if (axis == 1) {
-                    cY[0] = plane; cY[1] = plane; cY[2] = plane; cY[3] = plane
-                    cZ[0] = u; cZ[1] = u2; cZ[2] = u2; cZ[3] = u
-                    cX[0] = v; cX[1] = v; cX[2] = v2; cX[3] = v2
-                    cU[0] = v; cU[1] = v; cU[2] = v2; cU[3] = v2
-                    cV[0] = u; cV[1] = u2; cV[2] = u2; cV[3] = u
-                } else {
-                    cZ[0] = plane; cZ[1] = plane; cZ[2] = plane; cZ[3] = plane
-                    cX[0] = u; cX[1] = u2; cX[2] = u2; cX[3] = u
-                    cY[0] = v; cY[1] = v; cY[2] = v2; cY[3] = v2
-                    cU[0] = u; cU[1] = u2; cU[2] = u2; cU[3] = u
-                    cV[0] = -v; cV[1] = -v; cV[2] = -v2; cV[3] = -v2
-                }
+                setFaceCorners(axis, plane, u, v, u2, v2)
                 // soft corner shadows: how dark each corner is
                 let sig = m[i + 9]
+                let w0 = 0, w1 = 0, w2 = 0, w3 = 0
                 if (sig) {
-                    cW[0] = AO_AMOUNT[sig & 3]
-                    cW[1] = AO_AMOUNT[(sig >> 2) & 3]
-                    cW[2] = AO_AMOUNT[(sig >> 4) & 3]
-                    cW[3] = AO_AMOUNT[(sig >> 6) & 3]
-                    aoFace = true
-                    fillQuad(look[k])
+                    w0 = AO_AMOUNT[sig & 3]
+                    w1 = AO_AMOUNT[(sig >> 2) & 3]
+                    w2 = AO_AMOUNT[(sig >> 4) & 3]
+                    w3 = AO_AMOUNT[(sig >> 6) & 3]
+                }
+                // shine and lamps: how much lighter each corner is
+                let glow = false
+                const sign = m[i + 1]
+                const fnx = axis == 0 ? sign : 0, fny = axis == 1 ? sign : 0, fnz = axis == 2 ? sign : 0
+                const lit = look[k + 9] == 1
+                const shiny = shininess(m[i + 7])
+                if ((shine > 0 && lit) || lampCount > 0) glow = glowCorners(fnx, fny, fnz, lit, shiny)
+                const color = look[k]
+                const neon = look[k + 10]
+                // a big face with light on it is lit in pieces of 2 blocks, so a
+                // lamp makes a round pool and a highlight is a spot, not a stripe
+                if (glow && fineLight && (m[i + 5] > 2 || m[i + 6] > 2)) {
+                    const sa = shadeMix, sb = shadeAlt, am = artMix, dm = dimMix
+                    const at0 = activeTile, tx0 = activeTexture
+                    for (let cu = u; cu < u2; cu += 2) {
+                        const cu2 = Math.min(u2, cu + 2)
+                        for (let cv = v; cv < v2; cv += 2) {
+                            const cv2 = Math.min(v2, cv + 2)
+                            setFaceCorners(axis, plane, cu, cv, cu2, cv2)
+                            shadeMix = sa; shadeAlt = sb; artMix = am; dimMix = dm
+                            activeTile = at0; activeTexture = tx0
+                            if (sig) {
+                                // the corner shadows of the whole face, carried over to this piece
+                                const a0 = (cu - u) / (u2 - u), a1 = (cu2 - u) / (u2 - u)
+                                const b0 = (cv - v) / (v2 - v), b1 = (cv2 - v) / (v2 - v)
+                                cW[0] = blend4(w0, w1, w2, w3, a0, b0)
+                                cW[1] = blend4(w0, w1, w2, w3, a1, b0)
+                                cW[2] = blend4(w0, w1, w2, w3, a1, b1)
+                                cW[3] = blend4(w0, w1, w2, w3, a0, b1)
+                                aoFace = true
+                            }
+                            glowFace = glowCorners(fnx, fny, fnz, lit, shiny)
+                            faceNeon = neon
+                            fillQuad(color)
+                            aoFace = false
+                            glowFace = false
+                        }
+                    }
+                } else {
+                    if (sig) {
+                        cW[0] = w0; cW[1] = w1; cW[2] = w2; cW[3] = w3
+                        aoFace = true
+                    }
+                    glowFace = glow
+                    faceNeon = neon
+                    fillQuad(color)
                     aoFace = false
-                } else fillQuad(look[k])
+                    glowFace = false
+                }
                 dimMix = 0
             }
         }
     }
+
+    // the 4 corners of a rectangle of a mesh: x, y, z and the texture's u, v
+    function setFaceCorners(axis: number, plane: number, u: number, v: number, u2: number, v2: number) {
+        if (axis == 0) {
+            cX[0] = plane; cX[1] = plane; cX[2] = plane; cX[3] = plane
+            cY[0] = u; cY[1] = u2; cY[2] = u2; cY[3] = u
+            cZ[0] = v; cZ[1] = v; cZ[2] = v2; cZ[3] = v2
+            cU[0] = v; cU[1] = v; cU[2] = v2; cU[3] = v2
+            cV[0] = -u; cV[1] = -u2; cV[2] = -u2; cV[3] = -u
+        } else if (axis == 1) {
+            cY[0] = plane; cY[1] = plane; cY[2] = plane; cY[3] = plane
+            cZ[0] = u; cZ[1] = u2; cZ[2] = u2; cZ[3] = u
+            cX[0] = v; cX[1] = v; cX[2] = v2; cX[3] = v2
+            cU[0] = v; cU[1] = v; cU[2] = v2; cU[3] = v2
+            cV[0] = u; cV[1] = u2; cV[2] = u2; cV[3] = u
+        } else {
+            cZ[0] = plane; cZ[1] = plane; cZ[2] = plane; cZ[3] = plane
+            cX[0] = u; cX[1] = u2; cX[2] = u2; cX[3] = u
+            cY[0] = v; cY[1] = v; cY[2] = v2; cY[3] = v2
+            cU[0] = u; cU[1] = u2; cU[2] = u2; cU[3] = u
+            cV[0] = -v; cV[1] = -v; cV[2] = -v2; cV[3] = -v2
+        }
+    }
+
+    // a value between 4 corners (0: u, v  1: u2, v  2: u2, v2  3: u, v2)
+    function blend4(w0: number, w1: number, w2: number, w3: number, a: number, b: number): number {
+        return w0 * (1 - a) * (1 - b) + w1 * a * (1 - b) + w2 * a * b + w3 * (1 - a) * b
+    }
+
+    const LOOK_SIZE = 11        // numbers kept for each rectangle's look
 
     // Colour, material slot, and shading of one rectangle of a mesh
     function lookAt(m: number[], i: number, out: number[]) {
@@ -2656,6 +3029,9 @@ namespace Arcade3D {
         out.push(texLight)
         // pictures in a deep shadow get darker still (shadow darkness)
         out.push(clamp((0.3 - lastBrightness) / 0.22, 0, 1))
+        // in the sun (for shine), and the material's own colour (for neon lines)
+        out.push(lastLit ? 1 : 0)
+        out.push(baseColor(m[i + 7]))
     }
 
     //% block="change rendering to $newMode"
@@ -2711,6 +3087,7 @@ namespace Arcade3D {
                         // the sky at full resolution, then the 3D picture over it (its sky is see-through)
                         if (skyOn) drawSkyOn(target)
                         target.blit(0, 0, SCREEN_W, SCREEN_H, pic, 0, 0, RW, RH, skyOn, false)
+                        if (crispEdges && outlineOn) drawCrispLines(target)
                     }
                 })
             }
@@ -2802,6 +3179,7 @@ namespace Arcade3D {
         if (!outlineOn || !faceIds) return
         let d = depth
         if (!d) return
+        if (neonOn || (crispEdges && px > 1)) { drawFancyOutlines(); return }
         const st = depthStamp
         for (let y = 1; y < RH - 1; y++) {
             let at = y * RW + 1
@@ -2838,6 +3216,109 @@ namespace Arcade3D {
                         }
                         pic.setPixel(x, y, c)
                     }
+                }
+                at++
+            }
+        }
+    }
+
+    // Neon and crisp outlines. First every line pixel is found, with the sides
+    // of it where the other face is (1 right, 2 left, 4 below, 8 above); then
+    // neon lines glow around them, and crisp lines are drawn later, on the
+    // screen, 1 screen pixel thin along those sides.
+    function drawFancyOutlines() {
+        const d = depth
+        const st = depthStamp
+        const n = RW * RH
+        if (!edgeBuf || edgeBuf.length != n) { edgeBuf = control.createBuffer(n); edgeCol = control.createBuffer(n) }
+        else edgeBuf.fill(0)
+        const crisp = crispEdges && px > 1
+        const nb = neonOn ? neonBuf : null
+        for (let y = 1; y < RH - 1; y++) {
+            let at = y * RW + 1
+            for (let x = 1; x < RW - 1; x++) {
+                let here = d[at] - st
+                if (here > 0) {
+                    let id = faceIds[at]
+                    let l = d[at - 1] - st, r = d[at + 1] - st, u = d[at - RW] - st, b = d[at + RW] - st
+                    if (l < 0) l = 0
+                    if (r < 0) r = 0
+                    if (u < 0) u = 0
+                    if (b < 0) b = 0
+                    let sides = 0
+                    if (faceIds[at + 1] != id && here >= r) sides |= 1
+                    if (faceIds[at - 1] != id && here > l) sides |= 2
+                    if (faceIds[at + RW] != id && here >= b) sides |= 4
+                    if (faceIds[at - RW] != id && here > u) sides |= 8
+                    if (!sides) {
+                        if (Math.abs(l + r - 2 * here) * 10 > here && here >= l && here >= r) sides |= here - l > here - r ? 2 : 1
+                        if (Math.abs(u + b - 2 * here) * 10 > here && here >= u && here >= b) sides |= here - u > here - b ? 8 : 4
+                    }
+                    if (sides && fogOn) {
+                        let far = DEPTH_SCALE / here
+                        if (far >= fogFar || BAYER[((y & 3) << 2) + (x & 3)] < (far - fogNear) / (fogFar - fogNear)) sides = 0
+                    }
+                    if (sides) {
+                        let c = outlineColor
+                        if (nb) {
+                            // each face's own colour, a shade lighter if it is a dark one
+                            const c0 = nb[at] & 15
+                            c = neonColor > 0 ? neonColor : (c0 == 15 || c0 == 12 || c0 == 10 || c0 == 14 || c0 == 8 ? lightOf[c0] : c0)
+                        }
+                        else if (outlineSoft) {
+                            c = darkOf[darkOf[pic.getPixel(x, y)]]
+                            if (c == 0) c = outlineColor
+                        }
+                        edgeBuf[at] = sides
+                        edgeCol[at] = c
+                    }
+                }
+                at++
+            }
+        }
+        if (crisp) return
+        // neon: a soft glow on both sides of each line, then the bright line
+        if (nb) {
+            for (let y = 1; y < RH - 1; y++) {
+                let at = y * RW + 1
+                const row = (y & 3) << 2
+                for (let x = 1; x < RW - 1; x++) {
+                    if (edgeBuf[at] && BAYER[row + (x & 3)] < (vectorLook ? 0.3 : 0.5)) {
+                        const g = darkOf[edgeCol[at]]
+                        if (!edgeBuf[at - 1] && d[at - 1] > st) pic.setPixel(x - 1, y, g)
+                        if (!edgeBuf[at + 1] && d[at + 1] > st) pic.setPixel(x + 1, y, g)
+                        if (!edgeBuf[at - RW] && d[at - RW] > st) pic.setPixel(x, y - 1, g)
+                        if (!edgeBuf[at + RW] && d[at + RW] > st) pic.setPixel(x, y + 1, g)
+                    }
+                    at++
+                }
+            }
+        }
+        for (let y = 1; y < RH - 1; y++) {
+            let at = y * RW + 1
+            for (let x = 1; x < RW - 1; x++) {
+                if (edgeBuf[at]) pic.setPixel(x, y, edgeCol[at])
+                at++
+            }
+        }
+    }
+
+    // crisp lines on the screen, over the scaled-up 3D picture
+    function drawCrispLines(target: Image) {
+        if (!edgeBuf || edgeBuf.length != RW * RH) return
+        const p = px
+        for (let y = 1; y < RH - 1; y++) {
+            let at = y * RW + 1
+            const Y = y * p
+            for (let x = 1; x < RW - 1; x++) {
+                const e = edgeBuf[at]
+                if (e) {
+                    const c = edgeCol[at]
+                    const X = x * p
+                    if (e & 1) target.fillRect(X + p - 1, Y, 1, p, c)
+                    if (e & 2) target.fillRect(X, Y, 1, p, c)
+                    if (e & 4) target.fillRect(X, Y + p - 1, p, 1, c)
+                    if (e & 8) target.fillRect(X, Y, p, 1, c)
                 }
                 at++
             }
@@ -2908,6 +3389,174 @@ namespace Arcade3D {
     //% group="Graphics" weight=80
     export function setOutlineStyle(style: OutlineStyle3D) {
         outlineSoft = style == OutlineStyle3D.Soft
+        neonOn = style == OutlineStyle3D.Neon
+        changed = true
+    }
+
+    /** The colour of neon outlines. 0: each face's own colour. */
+    //% block="3D neon colour $color" blockId=arcade3d_neon_colour
+    //% color.shadow=colorindexpicker color.defl=0
+    //% group="Graphics" weight=79
+    export function setNeonColor(color: number) {
+        neonColor = clamp(Math.floor(color), 0, 15)
+        changed = true
+    }
+
+    /**
+     * The vector look: faces almost black, edges as glowing neon lines, like
+     * an old vector arcade game. Off: back to normal faces (the outlines stay).
+     */
+    //% block="3D vector look $on" blockId=arcade3d_vector_look
+    //% on.shadow=toggleOnOff on.defl=true
+    //% group="Graphics" weight=78
+    export function setVectorLook(on: boolean) {
+        vectorLook = on
+        if (on) {
+            outlineOn = true
+            neonOn = true
+        }
+        lightVersion++
+        changed = true
+    }
+
+    /** With big 3D pixels, the outlines stay 1 screen pixel thin and sharp. */
+    //% block="3D crisp edges $on" blockId=arcade3d_crisp_edges
+    //% on.shadow=toggleOnOff on.defl=true
+    //% group="Graphics" weight=77
+    export function setCrispEdges(on: boolean) {
+        crispEdges = on
+        changed = true
+    }
+
+    /**
+     * Highlights where the sun shines back at you, in percent: they move when
+     * the camera moves. Metal, water and glass shine the most.
+     */
+    //% block="3D shine $percent" blockId=arcade3d_shine
+    //% percent.min=0 percent.max=100 percent.defl=60
+    //% group="Look" weight=105
+    export function setShine(percent: number) {
+        shine = clamp(percent, 0, 100) / 100
+        lightVersion++
+        changed = true
+    }
+
+    /**
+     * Light big faces in small pieces, so lamps make a round pool of light and
+     * highlights are spots (nicer, a bit slower).
+     */
+    //% block="3D fine light $on" blockId=arcade3d_fine_light
+    //% on.shadow=toggleOnOff on.defl=true
+    //% group="Look" weight=104
+    export function setFineLight(on: boolean) {
+        fineLight = on
+        changed = true
+    }
+
+    /** A lamp: it lights everything near it (radius in blocks, brightness in percent). Gives its number. */
+    //% block="add 3D light at x $x y $y z $z radius $radius brightness $brightness" blockId=arcade3d_add_light
+    //% radius.defl=5 brightness.defl=80 inlineInputMode=inline
+    //% group="Look" weight=103
+    export function addLight(x: number, y: number, z: number, radius: number, brightness: number): number {
+        let id = lampR.indexOf(0)
+        if (id < 0) {
+            id = lampX.length
+            lampX.push(0); lampY.push(0); lampZ.push(0); lampR.push(0); lampP.push(0)
+        }
+        lampX[id] = x; lampY[id] = y; lampZ[id] = z
+        lampR[id] = Math.max(0.5, radius)
+        lampP[id] = clamp(brightness, 0, 200) / 100
+        countLamps()
+        return id
+    }
+
+    /** Moves a lamp. */
+    //% block="move 3D light $id to x $x y $y z $z" blockId=arcade3d_move_light
+    //% inlineInputMode=inline
+    //% group="Look" weight=102
+    export function moveLight(id: number, x: number, y: number, z: number) {
+        if (id < 0 || id >= lampX.length || lampR[id] <= 0) return
+        if (lampX[id] == x && lampY[id] == y && lampZ[id] == z) return
+        lampX[id] = x; lampY[id] = y; lampZ[id] = z
+        changed = true
+    }
+
+    /** Changes how bright a lamp is (0 is off). */
+    //% block="set 3D light $id brightness $brightness" blockId=arcade3d_light_brightness
+    //% group="Look" weight=101
+    export function setLightBrightness(id: number, brightness: number) {
+        if (id < 0 || id >= lampX.length || lampR[id] <= 0) return
+        lampP[id] = clamp(brightness, 0, 200) / 100
+        changed = true
+    }
+
+    /** Takes a lamp away. */
+    //% block="remove 3D light $id" blockId=arcade3d_remove_light
+    //% group="Look" weight=100
+    export function removeLight(id: number) {
+        if (id < 0 || id >= lampX.length) return
+        lampR[id] = 0
+        countLamps()
+    }
+
+    /** Takes all lamps away. */
+    //% block="remove all 3D lights" blockId=arcade3d_clear_lights
+    //% group="Look" weight=99
+    export function clearLights() {
+        for (let i = 0; i < lampR.length; i++) lampR[i] = 0
+        countLamps()
+    }
+
+    function countLamps() {
+        lampCount = 0
+        for (let r of lampR) if (r > 0) lampCount++
+        changed = true
+    }
+
+    /**
+     * Day and night: the sun goes round once in this many seconds; the light,
+     * the sky and every shadow follow it. 0 stops it.
+     */
+    //% block="3D day and night every $seconds seconds" blockId=arcade3d_day_cycle
+    //% seconds.defl=120
+    //% group="Look" weight=98
+    export function setDayCycle(seconds: number) {
+        dayLength = Math.max(0, seconds)
+        dayLast = game.runtime()
+        dayNext = 0
+        if (dayLength > 0) applyTimeOfDay(true)
+    }
+
+    /** The time of day, in hours: 0 is midnight, 6 sunrise, 12 noon, 18 sunset. */
+    //% block="3D time of day $hour" blockId=arcade3d_time_of_day
+    //% hour.min=0 hour.max=24 hour.defl=10
+    //% group="Look" weight=97
+    export function setTimeOfDay(hour: number) {
+        dayClock = ((hour % 24) + 24) % 24 / 24
+        applyTimeOfDay(true)
+    }
+
+    /** The time of day now, in hours (0 to 24). */
+    //% block="3D time of day" blockId=arcade3d_time_now
+    //% group="Look" weight=96
+    export function timeOfDay(): number {
+        return dayClock * 24
+    }
+
+    /** How many parts of the world get new shadows each picture while the sun moves (more: smoother, slower). */
+    //% block="3D shadows follow the sun $parts parts per picture" blockId=arcade3d_shadow_refresh
+    //% parts.defl=3 advanced=true
+    //% group="Look"
+    export function setShadowRefresh(parts: number) {
+        shadowRefresh = Math.max(1, Math.round(parts))
+    }
+
+    /** Enemies and things cast shadows on the ground. */
+    //% block="3D things cast shadows $on" blockId=arcade3d_thing_shadows
+    //% on.shadow=toggleOnOff on.defl=true
+    //% group="Look" weight=95
+    export function setThingShadows(on: boolean) {
+        thingShadows = on
         changed = true
     }
 
@@ -2976,31 +3625,39 @@ namespace Arcade3D {
 
     let quality = 4
     /**
-     * Picture quality from 1 (fastest) to 5 (best).
+     * Picture quality from 1 (fastest) to 6 (insane).
      * 1: big pixels, nothing extra. 2: big pixels with outlines, corners and
      * smooth light. 3: every pixel. 4: and shadows that follow every block
      * (what "start 3D game" uses). 5: and you see further, with stronger corners.
+     * 6: and shine, fine light, crisp edges: everything on.
      */
     //% block="3D picture quality $level" blockId=arcade3d_quality_slider
-    //% level.min=1 level.max=5 level.defl=4
+    //% level.min=1 level.max=6 level.defl=4
     //% group="Graphics" weight=120
     export function setQuality(level: number) {
-        quality = clamp(Math.round(level), 1, 5)
+        quality = clamp(Math.round(level), 1, 6)
         forgetMeasurements()
         setGraphics(quality <= 2 ? Quality3D.Fast : Quality3D.Sharp)
         setOutlines(quality >= 2, outlineColor)
-        setCornerShadows(quality >= 2, quality == 5 ? 7 : 6)
+        setCornerShadows(quality >= 2, quality >= 5 ? 7 : 6)
         setSmoothLight(quality >= 2)
         setDithering(quality >= 2)
         setExactShadows(quality >= 4)
         // fog starts far enough that nearby things stay clear
-        const near = [20, 20, 20, 18, 26][quality - 1]
-        const far = [28, 34, 40, 44, 64][quality - 1]
+        const near = [20, 20, 20, 18, 26, 30][quality - 1]
+        const far = [28, 34, 40, 44, 64, 80][quality - 1]
         viewFar = 0
+        // 6, insane: shine, fine light, crisp edges and things' shadows too
+        const insane = quality == 6
+        shine = insane ? 0.7 : 0
+        fineLight = insane
+        crispEdges = insane
+        thingShadows = quality >= 4
+        lightVersion++
         setFog(fogOn || quality >= 1, near, far)
     }
 
-    /** The picture quality in use (1 to 5). */
+    /** The picture quality in use (1 to 6). */
     export function pictureQuality(): number {
         return quality
     }
@@ -3426,7 +4083,9 @@ enum OutlineStyle3D {
     //% block="sharp"
     Sharp,
     //% block="soft"
-    Soft
+    Soft,
+    //% block="neon"
+    Neon
 }
 
 enum Light3D {
@@ -4560,6 +5219,11 @@ namespace Arcade3D {
         const eye = getCameraYaw()
         const cos = Math.cos(eye)
         const sin = Math.sin(eye)
+        // shadows first, on the ground: they follow the things and the sun
+        const L = _lightInfo()
+        if (L[5] && L[6] && L[1] > 0.08) {
+            for (const t of things) if (!t.picture && t._parts.length > 0) paintThingShadow(t)
+        }
         for (const t of things) {
             // behind the player?
             const dx = t.x - getCameraX()
@@ -4573,6 +5237,55 @@ namespace Arcade3D {
         }
         for (const b of shots) paintCube(b)
         for (const b of bits) paintCube(b)
+    }
+
+    // A thing's shadow: every box of it, pushed down onto the ground along the
+    // sun's direction, drawn as a darker patch on whatever ground is there
+    const shadowPts: number[] = []
+    function paintThingShadow(t: Thing3D) {
+        // the ground under it
+        let gy = Math.floor(t.y + 0.01) - 1
+        const bx = Math.floor(t.x), bz = Math.floor(t.z)
+        while (gy > t.y - 8 && getBlock(bx, gy, bz) == AIR) gy--
+        const ground = gy + 1 + 0.02
+        if (t.y - ground > 6) return
+        // too far away to see?
+        const dx = t.x - getCameraX(), dz = t.z - getCameraZ()
+        if (dx * dx + dz * dz > 30 * 30) return
+        const a = t.angle * Math.PI / 180
+        const cos = Math.cos(a), sin = Math.sin(a)
+        const swing = Math.sin(t._walk * 4) * (t._speed > 0 ? 0.55 : 0)
+        const wide = t.size, high = t.size
+        const up = t.flies ? 0.25 + Math.sin(game.runtime() / 300) * 0.12 : 0
+        const L = _lightInfo()
+        const kx = -L[0] / L[1], kz = -L[2] / L[1]
+        for (const part of t._parts) {
+            const p = part as Part
+            const turn = p.move == Move3D.Left ? swing : p.move == Move3D.Right ? -swing : 0
+            const tc = Math.cos(turn), ts = Math.sin(turn)
+            let n = 0
+            for (let i = 0; i < 8; i++) {
+                let x = p.x + ((i & 1) ? p.w / 2 : -p.w / 2)
+                let y = (i & 2) ? p.h : 0
+                let z = (i & 4) ? p.d / 2 : -p.d / 2
+                if (turn != 0) {
+                    const below = y - p.h
+                    y = p.h + below * tc - z * ts
+                    z = below * ts + z * tc
+                }
+                y = (y + p.y) * high + up
+                z += p.z
+                const wx = t.x + (x * cos + z * sin) * wide
+                const wy = t.y + y
+                const wz = t.z + (z * cos - x * sin) * wide
+                // along the sun's rays down to the ground
+                const h = wy - ground
+                shadowPts[n * 2] = wx + kx * h
+                shadowPts[n * 2 + 1] = wz + kz * h
+                n++
+            }
+            _paintShadow(shadowPts, n, ground)
+        }
     }
 
     function shade(color: number, light: number): number {
@@ -4598,6 +5311,7 @@ namespace Arcade3D {
             wide *= 1 - stretch * 0.5
         }
         const c: number[] = []
+        const L = _lightInfo()
         for (const part of t._parts) {
             const p = part as Part
             const turn = p.move == Move3D.Left ? swing : p.move == Move3D.Right ? -swing : 0
@@ -4638,9 +5352,13 @@ namespace Arcade3D {
                 const nz = ax * by - ay * bx
                 if (nx * (eyeX - c[i0]) + ny * (eyeY - c[i0 + 1]) + nz * (eyeZ - c[i0 + 2]) <= 0) continue
                 const long = Math.max(0.00001, Math.sqrt(nx * nx + ny * ny + nz * nz))
-                const light = 0.45 + (nx * -0.4 + ny * 0.85 + nz * -0.5) / long * 0.6
-                paintFace([c[i0], c[i0 + 1], c[i0 + 2], c[i1], c[i1 + 1], c[i1 + 2], c[i2], c[i2 + 1], c[i2 + 2], c[i3], c[i3 + 1], c[i3 + 2]],
-                    flash ? 1 : shade(p.color, light))
+                // lit by the real sun: its sunny sides change when the sun moves
+                const fx = nx / long, fy = ny / long, fz = nz / long
+                const toSun = fx * L[0] + fy * L[1] + fz * L[2]
+                const light = L[3] + Math.max(0, toSun) * L[4]
+                const quad = [c[i0], c[i0 + 1], c[i0 + 2], c[i1], c[i1 + 1], c[i1 + 2], c[i2], c[i2 + 1], c[i2 + 2], c[i3], c[i3 + 1], c[i3 + 2]]
+                if (flash) paintFace(quad, 1)
+                else _paintLitFace(quad, shade(p.color, light), p.color, fx, fy, fz, toSun > 0.05)
             }
         }
     }

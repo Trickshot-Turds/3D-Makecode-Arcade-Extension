@@ -270,7 +270,41 @@ Note: quality does not change the size of the screen. For the sharpest picture u
 
 Shadows: blocks and smooth shapes cast shadows on the ground and on each other.
 
+### Insane graphics (0.19)
+
+| Block | What it does |
+|---|---|
+| `3D picture quality [6]` | 6 is "insane": everything below on at once (slowest, sharpest) |
+| `3D shine [60]` | highlights where the sun shines back at you; they move as the camera moves. Metal, water and glass shine most |
+| `add 3D light at x y z radius [5] brightness [80]` | a lamp: a soft pool of light on everything near it. Gives its number for `move 3D light`, `set 3D light brightness` and `remove 3D light` |
+| `3D day and night every [120] seconds` | the sun goes round; the light, the sky and every shadow follow it. `3D time of day [10]` sets the hour (6 sunrise, 12 noon, 18 sunset) |
+| `3D things cast shadows [on]` | enemies and things cast shadows shaped like themselves, which move with them and with the sun |
+| `3D outline style [neon]` | glowing lines in each face's own colour (`3D neon colour` picks one colour for all) |
+| `3D vector look [on]` | dark faces with neon lines, like an old vector arcade game |
+| `3D crisp edges [on]` | with big 3D pixels, the outlines stay 1 screen pixel thin and sharp |
+| `3D fine light [on]` | big faces are lit in small pieces, so lamps make round pools and highlights are spots |
+
+Example: a lamp that follows the player
+
+```typescript
+let lamp = Arcade3D.addLight(0, 1.5, 0, 5, 90)
+game.onUpdate(function () {
+    Arcade3D.moveLight(lamp, Arcade3D.playerPosition(Axis3D.X), 1.5, Arcade3D.playerPosition(Axis3D.Z))
+})
+```
+
+Things and enemies are now lit by the real sun (their sunny sides change when the sun moves).
+
 ---
+
+## What's new in 0.19
+
+- **Insane graphics**: picture quality 6, shine that follows the camera, lamps, a day and night
+  cycle where every shadow follows the sun, shadows under things and enemies, neon outlines, the
+  vector look and crisp edges. See "Insane graphics" above.
+- **Shadows follow a moving sun smoothly**: a few parts of the world get new shadows each picture,
+  so the sun can move all the time without the game stopping to redo the whole world.
+- Things and enemies are lit by the sun you set, not by a fixed light.
 
 ## What's new in 0.18
 
